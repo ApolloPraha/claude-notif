@@ -17,7 +17,7 @@ cd claude-notif
 claude-notify test      # hear and see it
 ```
 
-It takes effect in **newly started** Claude Code sessions.
+It takes effect right away, including in Claude Code sessions that are already running. Claude Code reloads hooks from `settings.json` when that file changes.
 
 ## Change the sound
 

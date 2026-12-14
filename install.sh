@@ -81,7 +81,7 @@ do_install() {
     echo
     "$BIN" status
     echo
-    echo "Takes effect in newly started Claude Code sessions. Try it now: claude-notify test"
+    echo "Takes effect right away, also in running Claude Code sessions. Try it now: claude-notify test"
 }
 
 do_uninstall() {
