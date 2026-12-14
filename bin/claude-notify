@@ -1,0 +1,232 @@
+#!/bin/bash
+# claude-notify: desktop notification + sound when Claude Code finishes a turn.
+#
+#   claude-notify hook        Stop-hook entry point (reads the hook JSON on stdin)
+#   claude-notify choose      pick the sound in a dialog (preview before saving)
+#   claude-notify set FILE    set the sound from the command line
+#   claude-notify test        play the sound and show a sample notification
+#   claude-notify status      show the configuration and whether the hook is installed
+#
+# Config: ${XDG_CONFIG_HOME:-~/.config}/claude-notify/config (KEY=value lines).
+set -u
+
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-notify"
+CONFIG="$CONFIG_DIR/config"
+SETTINGS="$HOME/.claude/settings.json"
+STAMP="${XDG_STATE_HOME:-$HOME/.local/state}/claude-notify/last-fired"
+DEFAULT_SOUND=/usr/share/sounds/ocean/stereo/completion-success.oga
+FALLBACK_SOUNDS=(
+    /usr/share/sounds/ocean/stereo/completion-success.oga
+    /usr/share/sounds/freedesktop/stereo/complete.oga
+)
+SOUND_DIRS=(/usr/share/sounds "${XDG_DATA_HOME:-$HOME/.local/share}/sounds")
+
+# Defaults, overridden by the config file.
+SOUND=$DEFAULT_SOUND
+VOLUME=1.0
+SOUND_ENABLED=yes
+POPUP_ENABLED=yes
+POPUP_TIMEOUT_MS=6000
+ICON=emblem-success
+
+load_config() {
+    [ -r "$CONFIG" ] || return 0
+    local key value
+    while IFS='=' read -r key value; do
+        key=${key//[[:space:]]/}
+        case "$key" in ''|\#*) continue ;; esac
+        value=${value%\"}; value=${value#\"}
+        case "$key" in
+            SOUND|VOLUME|SOUND_ENABLED|POPUP_ENABLED|POPUP_TIMEOUT_MS|ICON) printf -v "$key" '%s' "$value" ;;
+        esac
+    done < "$CONFIG"
+}
+
+write_default_config() {
+    [ -e "$CONFIG" ] && return 0
+    mkdir -p "$CONFIG_DIR"
+    cat > "$CONFIG" <<EOF
+# claude-notify configuration. Change the sound with: claude-notify choose
+SOUND=$DEFAULT_SOUND
+# Playback volume, 0.0 - 1.0 (pw-play --volume)
+VOLUME=1.0
+# yes / no
+SOUND_ENABLED=yes
+POPUP_ENABLED=yes
+POPUP_TIMEOUT_MS=6000
+# Icon name from the icon theme, or a path to an image
+ICON=emblem-success
+EOF
+}
+
+# set_key KEY VALUE: replace or append one line in the config, keeping the rest.
+set_key() {
+    write_default_config
+    local tmp
+    tmp=$(mktemp "$CONFIG_DIR/.config.XXXXXX") || return 1
+    awk -v k="$1" -v v="$2" '
+        BEGIN { done = 0 }
+        $0 ~ "^[[:space:]]*" k "[[:space:]]*=" { if (!done) print k "=" v; done = 1; next }
+        { print }
+        END { if (!done) print k "=" v }
+    ' "$CONFIG" > "$tmp" && mv -f "$tmp" "$CONFIG"
+}
+
+resolve_sound() {
+    local f
+    for f in "$SOUND" "${FALLBACK_SOUNDS[@]}"; do
+        [ -n "$f" ] && [ -r "$f" ] && { printf '%s\n' "$f"; return 0; }
+    done
+    return 1
+}
+
+# play FILE [wait]: background by default so the hook returns at once.
+play() {
+    local file=$1 wait=${2:-} cmd
+    if command -v pw-play >/dev/null; then
+        cmd=(pw-play --volume="$VOLUME" "$file")
+    elif command -v paplay >/dev/null; then
+        cmd=(paplay "$file")
+    elif command -v canberra-gtk-play >/dev/null; then
+        cmd=(canberra-gtk-play -f "$file")
+    else
+        return 1
+    fi
+    if [ -n "$wait" ]; then
+        "${cmd[@]}" >/dev/null 2>&1
+    else
+        setsid -f "${cmd[@]}" >/dev/null 2>&1 </dev/null
+    fi
+}
+
+escape_markup() {
+    local s=$1
+    s=${s//&/&amp;}; s=${s//</&lt;}; s=${s//>/&gt;}
+    printf '%s' "$s"
+}
+
+popup() {
+    command -v notify-send >/dev/null || return 0
+    setsid -f notify-send -a "Claude Code" -i "$ICON" -u normal -t "$POPUP_TIMEOUT_MS" \
+        "$(escape_markup "$1")" "$(escape_markup "$2")" >/dev/null 2>&1 </dev/null
+}
+
+notify() {
+    local title=$1 body=$2 sound
+    if [ "$SOUND_ENABLED" = yes ] && sound=$(resolve_sound); then
+        play "$sound"
+    fi
+    [ "$POPUP_ENABLED" = yes ] && popup "$title" "$body"
+    return 0
+}
+
+cmd_hook() {
+    local input cwd="" msg="" project body
+    input=$(cat 2>/dev/null || true)
+    if command -v jq >/dev/null && [ -n "$input" ]; then
+        cwd=$(jq -r '.cwd // empty' <<<"$input" 2>/dev/null)
+        msg=$(jq -r '.last_assistant_message // empty' <<<"$input" 2>/dev/null)
+    fi
+    [ -n "$cwd" ] || cwd=$PWD
+    project=${cwd%/}; project=${project##*/}; [ -n "$project" ] || project=$cwd
+    # First non-empty line of the reply, without markdown decoration, max ~120 chars.
+    body=$(printf '%s\n' "$msg" | sed -e 's/^[[:space:]#>*`-]*//' -e 's/[*`]//g' | awk 'NF { print; exit }')
+    [ ${#body} -gt 120 ] && body="${body:0:117}…"
+    [ -n "$body" ] || body="Finished in $cwd"
+    notify "Claude finished · $project" "$body"
+    { mkdir -p "${STAMP%/*}" && printf '%s  %s\n' "$(date '+%F %T')" "$cwd" > "$STAMP"; } 2>/dev/null
+}
+
+list_sounds() {
+    local d
+    for d in "${SOUND_DIRS[@]}"; do
+        [ -d "$d" ] && find -L "$d" -type f \
+            \( -iname '*.oga' -o -iname '*.ogg' -o -iname '*.wav' -o -iname '*.flac' -o -iname '*.mp3' -o -iname '*.opus' \) 2>/dev/null
+    done | sort -u
+}
+
+label_of() {
+    local f=$1 d
+    for d in "${SOUND_DIRS[@]}"; do
+        case "$f" in "$d"/*) f=${f#"$d"/}; break ;; esac
+    done
+    f=${f%.*}; f=${f/\/stereo\//\/}
+    printf '%s' "${f//\// · }"
+}
+
+save_sound() {
+    set_key SOUND "$1"
+    SOUND=$1
+    echo "Sound set to: $1"
+}
+
+cmd_set() {
+    local f=${1:-}
+    [ -n "$f" ] || { echo "usage: claude-notify set FILE" >&2; return 2; }
+    f=$(readlink -f -- "$f")
+    [ -r "$f" ] || { echo "Not readable: $1" >&2; return 1; }
+    save_sound "$f"
+}
+
+cmd_choose() {
+    command -v kdialog >/dev/null || { echo "kdialog not found (sudo dnf install kdialog); use: claude-notify set FILE" >&2; return 1; }
+    local -a items=()
+    local f choice
+    while IFS= read -r f; do
+        items+=("$f" "$(label_of "$f")")
+    done < <(list_sounds)
+    while :; do
+        choice=$(kdialog --title "Claude Code notification sound" --geometry 520x640 \
+            --default "$SOUND" \
+            --menu "Current: $(label_of "$SOUND")\n\nPick a sound to preview it:" \
+            "__browse__" "Browse for any file…" "${items[@]}") || return 0
+        if [ "$choice" = "__browse__" ]; then
+            choice=$(kdialog --title "Choose a sound file" --getopenfilename "${SOUND%/*}" \
+                "Audio files (*.oga *.ogg *.wav *.flac *.mp3 *.opus)") || continue
+        fi
+        [ -r "$choice" ] || continue
+        play "$choice"
+        kdialog --title "Claude Code notification sound" \
+            --yesnocancel "Use this sound?\n\n$(label_of "$choice")\n\n(No = back to the list)" \
+            --yes-label "Use it" --no-label "Back" --cancel-label "Quit"
+        case $? in
+            0) save_sound "$choice"; kdialog --title "Claude Code notification sound" --passivepopup "Sound set to $(label_of "$choice")" 3 ; return 0 ;;
+            1) continue ;;
+            *) return 0 ;;
+        esac
+    done
+}
+
+cmd_test() {
+    local s
+    s=$(resolve_sound) || s="(none found)"
+    echo "Playing: $s"
+    notify "Claude finished · test" "This is how a finished Claude Code turn sounds."
+}
+
+cmd_status() {
+    echo "Config:  $CONFIG $( [ -e "$CONFIG" ] || echo '(not created, defaults in use)')"
+    echo "Sound:   $SOUND $( [ -r "$SOUND" ] || echo '(MISSING, fallback used)')"
+    echo "Volume:  $VOLUME   sound: $SOUND_ENABLED   popup: $POPUP_ENABLED"
+    if command -v jq >/dev/null && [ -r "$SETTINGS" ] &&
+        jq -e 'any(.hooks.Stop[]?.hooks[]?; (.command // "") | test("claude-notify"))' "$SETTINGS" >/dev/null 2>&1; then
+        echo "Hook:    installed in $SETTINGS"
+    else
+        echo "Hook:    NOT installed (run install.sh)"
+    fi
+    echo "Last:    $(cat "$STAMP" 2>/dev/null || echo 'never fired yet')"
+}
+
+load_config
+case "${1:-}" in
+    hook)   cmd_hook ;;
+    choose) cmd_choose ;;
+    set)    shift; cmd_set "$@" ;;
+    test)   cmd_test ;;
+    status) cmd_status ;;
+    *)      sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; [ -z "${1:-}" ] || exit 2 ;;
+esac
+exit_code=$?
+# Never fail the Claude Code hook.
+[ "${1:-}" = hook ] && exit 0
+exit $exit_code
