@@ -1,11 +1,12 @@
 #!/bin/bash
-# claude-notify: desktop notification + sound when Claude Code finishes a turn.
+# claude-notify: desktop notification + sound when Claude Code finishes a turn
+# or needs you (permission prompt, a question, plan approval, MCP input).
 #
-#   claude-notify hook        Stop-hook entry point (reads the hook JSON on stdin)
-#   claude-notify choose      pick the sound in a dialog (preview before saving)
-#   claude-notify set FILE    set the sound from the command line
-#   claude-notify test        play the sound and show a sample notification
-#   claude-notify status      show the configuration and whether the hook is installed
+#   claude-notify hook                      hook entry point (reads the hook JSON on stdin)
+#   claude-notify choose [finish|attention] pick a sound in a dialog (preview before saving)
+#   claude-notify set [--attention] FILE    set a sound from the command line
+#   claude-notify test [finish|attention]   play the sound(s) and show sample notifications
+#   claude-notify status                    show the configuration and which hooks are installed
 #
 # Config: ${XDG_CONFIG_HOME:-~/.config}/claude-notify/config (KEY=value lines).
 set -u
@@ -13,21 +14,36 @@ set -u
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-notify"
 CONFIG="$CONFIG_DIR/config"
 SETTINGS="$HOME/.claude/settings.json"
-STAMP="${XDG_STATE_HOME:-$HOME/.local/state}/claude-notify/last-fired"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/claude-notify"
+STAMP="$STATE_DIR/last-fired"
 DEFAULT_SOUND=/usr/share/sounds/ocean/stereo/completion-success.oga
+DEFAULT_ATTENTION_SOUND=/usr/share/sounds/ocean/stereo/dialog-question.oga
 FALLBACK_SOUNDS=(
     /usr/share/sounds/ocean/stereo/completion-success.oga
     /usr/share/sounds/freedesktop/stereo/complete.oga
 )
+FALLBACK_ATTENTION_SOUNDS=(
+    /usr/share/sounds/ocean/stereo/dialog-question.oga
+    /usr/share/sounds/ocean/stereo/message-attention.oga
+    /usr/share/sounds/freedesktop/stereo/dialog-information.oga
+)
+# A permission prompt this soon after a question/plan alert in the same session
+# is treated as the same wait and not announced twice.
+DEDUPE_SECONDS=20
 SOUND_DIRS=(/usr/share/sounds "${XDG_DATA_HOME:-$HOME/.local/share}/sounds")
 
 # Defaults, overridden by the config file.
 SOUND=$DEFAULT_SOUND
+ATTENTION_SOUND=$DEFAULT_ATTENTION_SOUND
 VOLUME=1.0
 SOUND_ENABLED=yes
 POPUP_ENABLED=yes
+ATTENTION_ENABLED=yes
+IDLE_REMINDER=no
 POPUP_TIMEOUT_MS=6000
 ICON=emblem-success
+ATTENTION_ICON=dialog-question
+LOG_EVENTS=no
 
 load_config() {
     [ -r "$CONFIG" ] || return 0
@@ -37,7 +53,8 @@ load_config() {
         case "$key" in ''|\#*) continue ;; esac
         value=${value%\"}; value=${value#\"}
         case "$key" in
-            SOUND|VOLUME|SOUND_ENABLED|POPUP_ENABLED|POPUP_TIMEOUT_MS|ICON) printf -v "$key" '%s' "$value" ;;
+            SOUND|ATTENTION_SOUND|VOLUME|SOUND_ENABLED|POPUP_ENABLED|ATTENTION_ENABLED|IDLE_REMINDER|\
+            POPUP_TIMEOUT_MS|ICON|ATTENTION_ICON|LOG_EVENTS) printf -v "$key" '%s' "$value" ;;
         esac
     done < "$CONFIG"
 }
@@ -46,16 +63,26 @@ write_default_config() {
     [ -e "$CONFIG" ] && return 0
     mkdir -p "$CONFIG_DIR"
     cat > "$CONFIG" <<EOF
-# claude-notify configuration. Change the sound with: claude-notify choose
+# claude-notify configuration. Change the sounds with: claude-notify choose
+# Sound when Claude finishes its turn
 SOUND=$DEFAULT_SOUND
+# Sound when Claude needs you: permission prompt, a question, plan approval, MCP input
+ATTENTION_SOUND=$DEFAULT_ATTENTION_SOUND
 # Playback volume, 0.0 - 1.0 (pw-play --volume)
 VOLUME=1.0
 # yes / no
 SOUND_ENABLED=yes
 POPUP_ENABLED=yes
+# Announce the "Claude needs you" cases (yes / no)
+ATTENTION_ENABLED=yes
+# Remind again when Claude has been waiting idle ~60 s after finishing (yes / no)
+IDLE_REMINDER=no
 POPUP_TIMEOUT_MS=6000
-# Icon name from the icon theme, or a path to an image
+# Icon names from the icon theme, or paths to images
 ICON=emblem-success
+ATTENTION_ICON=dialog-question
+# Append every hook event to ~/.local/state/claude-notify/events.log (yes / no)
+LOG_EVENTS=no
 EOF
 }
 
@@ -72,9 +99,12 @@ set_key() {
     ' "$CONFIG" > "$tmp" && mv -f "$tmp" "$CONFIG"
 }
 
+# resolve_sound [attention]: first readable file of the configured sound and its fallbacks.
 resolve_sound() {
     local f
-    for f in "$SOUND" "${FALLBACK_SOUNDS[@]}"; do
+    local -a cands=("$SOUND" "${FALLBACK_SOUNDS[@]}")
+    [ "${1:-}" = attention ] && cands=("$ATTENTION_SOUND" "${FALLBACK_ATTENTION_SOUNDS[@]}" "${cands[@]}")
+    for f in "${cands[@]}"; do
         [ -n "$f" ] && [ -r "$f" ] && { printf '%s\n' "$f"; return 0; }
     done
     return 1
@@ -101,40 +131,102 @@ play() {
 
 escape_markup() {
     local s=$1
-    s=${s//&/&amp;}; s=${s//</&lt;}; s=${s//>/&gt;}
+    # Quoted replacements: since bash 5.2 an unquoted & stands for the matched text.
+    s=${s//&/'&amp;'}; s=${s//</'&lt;'}; s=${s//>/'&gt;'}
     printf '%s' "$s"
 }
 
+# popup TITLE BODY [ICON]
 popup() {
     command -v notify-send >/dev/null || return 0
-    setsid -f notify-send -a "Claude Code" -i "$ICON" -u normal -t "$POPUP_TIMEOUT_MS" \
+    setsid -f notify-send -a "Claude Code" -i "${3:-$ICON}" -u normal -t "$POPUP_TIMEOUT_MS" \
         "$(escape_markup "$1")" "$(escape_markup "$2")" >/dev/null 2>&1 </dev/null
 }
 
+# notify KIND TITLE BODY, KIND is finish or attention.
 notify() {
-    local title=$1 body=$2 sound
-    if [ "$SOUND_ENABLED" = yes ] && sound=$(resolve_sound); then
+    local kind=$1 title=$2 body=$3 sound icon=$ICON
+    [ "$kind" = attention ] && icon=$ATTENTION_ICON
+    if [ "$SOUND_ENABLED" = yes ] && sound=$(resolve_sound "$kind"); then
         play "$sound"
     fi
-    [ "$POPUP_ENABLED" = yes ] && popup "$title" "$body"
+    [ "$POPUP_ENABLED" = yes ] && popup "$title" "$body" "$icon"
     return 0
 }
 
+# oneline TEXT: first non-empty line without markdown decoration, max ~120 chars.
+oneline() {
+    local s
+    s=$(printf '%s\n' "$1" | sed -e 's/^[[:space:]#>*`-]*//' -e 's/[*`]//g' | awk 'NF { print; exit }')
+    [ ${#s} -gt 120 ] && s="${s:0:117}…"
+    printf '%s' "$s"
+}
+
+# mtime FILE: modification time in epoch seconds, 0 if missing.
+mtime() { stat -c %Y -- "$1" 2>/dev/null || echo 0; }
+
+# The hook is registered for Stop, Notification and PreToolUse (AskUserQuestion, ExitPlanMode);
+# the event name in the JSON decides what to announce. Prints nothing, never blocks.
 cmd_hook() {
-    local input cwd="" msg="" project body
+    local input="" event="" cwd="" ntype="" tool="" text="" session="" project kind title body
     input=$(cat 2>/dev/null || true)
     if command -v jq >/dev/null && [ -n "$input" ]; then
-        cwd=$(jq -r '.cwd // empty' <<<"$input" 2>/dev/null)
-        msg=$(jq -r '.last_assistant_message // empty' <<<"$input" 2>/dev/null)
+        # One jq call; fields are separated by the unit separator so text may contain tabs.
+        IFS=$'\x1f' read -r -d '' event cwd ntype tool session text < <(jq -j '
+            [ .hook_event_name // "", .cwd // "", .notification_type // "", .tool_name // "",
+              .session_id // "",
+              ( .last_assistant_message // .tool_input.questions[0].question // .message // "" ) ]
+            | map(tostring | gsub("\u001f"; " ")) | join("\u001f")' <<<"$input" 2>/dev/null)
     fi
+    [ -n "$event" ] || event=Stop
     [ -n "$cwd" ] || cwd=$PWD
     project=${cwd%/}; project=${project##*/}; [ -n "$project" ] || project=$cwd
-    # First non-empty line of the reply, without markdown decoration, max ~120 chars.
-    body=$(printf '%s\n' "$msg" | sed -e 's/^[[:space:]#>*`-]*//' -e 's/[*`]//g' | awk 'NF { print; exit }')
-    [ ${#body} -gt 120 ] && body="${body:0:117}…"
-    [ -n "$body" ] || body="Finished in $cwd"
-    notify "Claude finished · $project" "$body"
-    { mkdir -p "${STAMP%/*}" && printf '%s  %s\n' "$(date '+%F %T')" "$cwd" > "$STAMP"; } 2>/dev/null
+    body=$(oneline "$text")
+    session=${session//[^A-Za-z0-9_-]/}
+
+    if [ "$LOG_EVENTS" = yes ]; then
+        { mkdir -p "$STATE_DIR" && printf '%s %s\n' "$(date '+%F %T')" "$(jq -c . <<<"$input" 2>/dev/null || printf '%s' "$input")" >> "$STATE_DIR/events.log"; } 2>/dev/null
+    fi
+
+    case "$event" in
+        Stop)
+            kind=finish; title="Claude finished"
+            [ -n "$body" ] || body="Finished in $cwd" ;;
+        PreToolUse)
+            case "$tool" in
+                AskUserQuestion) title="Claude has a question" ;;
+                ExitPlanMode) title="Claude wants you to approve a plan"; body="The plan is ready for review." ;;
+                *) return 0 ;;
+            esac
+            kind=attention
+            [ -n "$session" ] && { mkdir -p "$STATE_DIR" && : > "$STATE_DIR/asked-$session"; } 2>/dev/null ;;
+        Notification)
+            kind=attention
+            case "$ntype" in
+                permission_prompt)
+                    title="Claude needs your permission"
+                    if [ -n "$session" ] && [ $(( $(date +%s) - $(mtime "$STATE_DIR/asked-$session") )) -lt "$DEDUPE_SECONDS" ]; then
+                        return 0   # the question/plan alert already announced this wait
+                    fi ;;
+                elicitation_dialog|elicitation_url_dialog|agent_needs_input) title="Claude needs your input" ;;
+                idle_prompt) [ "$IDLE_REMINDER" = yes ] || return 0; title="Claude is waiting for you" ;;
+                *) return 0 ;;
+            esac ;;
+        *) return 0 ;;
+    esac
+    [ "$kind" = attention ] && [ "$ATTENTION_ENABLED" != yes ] && return 0
+    [ -n "$body" ] || body="Waiting in $cwd"
+
+    notify "$kind" "$title · $project" "$body"
+    {
+        mkdir -p "$STATE_DIR"
+        printf '%s  %s  %s\n' "$(date '+%F %T')" "$title" "$cwd" > "$STAMP"
+        local f now
+        now=$(date +%s)
+        for f in "$STATE_DIR"/asked-*; do
+            [ -e "$f" ] && [ $(( now - $(mtime "$f") )) -gt 86400 ] && rm -f -- "$f"
+        done
+    } 2>/dev/null
 }
 
 list_sounds() {
@@ -154,43 +246,58 @@ label_of() {
     printf '%s' "${f//\// · }"
 }
 
+# save_sound KEY FILE, KEY is SOUND or ATTENTION_SOUND.
 save_sound() {
-    set_key SOUND "$1"
-    SOUND=$1
-    echo "Sound set to: $1"
+    set_key "$1" "$2"
+    printf -v "$1" '%s' "$2"
+    if [ "$1" = ATTENTION_SOUND ]; then echo "Needs-you sound set to: $2"; else echo "Finished sound set to: $2"; fi
 }
 
 cmd_set() {
-    local f=${1:-}
-    [ -n "$f" ] || { echo "usage: claude-notify set FILE" >&2; return 2; }
+    local key=SOUND f
+    [ "${1:-}" = --attention ] && { key=ATTENTION_SOUND; shift; }
+    f=${1:-}
+    [ -n "$f" ] || { echo "usage: claude-notify set [--attention] FILE" >&2; return 2; }
     f=$(readlink -f -- "$f")
     [ -r "$f" ] || { echo "Not readable: $1" >&2; return 1; }
-    save_sound "$f"
+    save_sound "$key" "$f"
 }
 
 cmd_choose() {
-    command -v kdialog >/dev/null || { echo "kdialog not found (sudo dnf install kdialog); use: claude-notify set FILE" >&2; return 1; }
+    command -v kdialog >/dev/null || { echo "kdialog not found (sudo dnf install kdialog); use: claude-notify set [--attention] FILE" >&2; return 1; }
     local -a items=()
-    local f choice
+    local f choice which=${1:-} key what current
+    if [ -z "$which" ]; then
+        which=$(kdialog --title "Claude Code notification sound" --geometry 420x220 \
+            --menu "Which sound do you want to change?" \
+            finish "Claude finished — $(label_of "$SOUND")" \
+            attention "Claude needs you — $(label_of "$ATTENTION_SOUND")") || return 0
+    fi
+    case "$which" in
+        finish) key=SOUND; what="Claude finished" ;;
+        attention) key=ATTENTION_SOUND; what="Claude needs you" ;;
+        *) echo "usage: claude-notify choose [finish|attention]" >&2; return 2 ;;
+    esac
+    current=${!key}
     while IFS= read -r f; do
         items+=("$f" "$(label_of "$f")")
     done < <(list_sounds)
     while :; do
-        choice=$(kdialog --title "Claude Code notification sound" --geometry 520x640 \
-            --default "$SOUND" \
-            --menu "Current: $(label_of "$SOUND")\n\nPick a sound to preview it:" \
+        choice=$(kdialog --title "Sound for: $what" --geometry 520x640 \
+            --default "$current" \
+            --menu "Current: $(label_of "$current")\n\nPick a sound to preview it:" \
             "__browse__" "Browse for any file…" "${items[@]}") || return 0
         if [ "$choice" = "__browse__" ]; then
-            choice=$(kdialog --title "Choose a sound file" --getopenfilename "${SOUND%/*}" \
+            choice=$(kdialog --title "Choose a sound file" --getopenfilename "${current%/*}" \
                 "Audio files (*.oga *.ogg *.wav *.flac *.mp3 *.opus)") || continue
         fi
         [ -r "$choice" ] || continue
         play "$choice"
-        kdialog --title "Claude Code notification sound" \
-            --yesnocancel "Use this sound?\n\n$(label_of "$choice")\n\n(No = back to the list)" \
+        kdialog --title "Sound for: $what" \
+            --yesnocancel "Use this sound for: $what?\n\n$(label_of "$choice")\n\n(No = back to the list)" \
             --yes-label "Use it" --no-label "Back" --cancel-label "Quit"
         case $? in
-            0) save_sound "$choice"; kdialog --title "Claude Code notification sound" --passivepopup "Sound set to $(label_of "$choice")" 3 ; return 0 ;;
+            0) save_sound "$key" "$choice"; kdialog --title "Claude Code notification sound" --passivepopup "$what: $(label_of "$choice")" 3 ; return 0 ;;
             1) continue ;;
             *) return 0 ;;
         esac
@@ -198,33 +305,46 @@ cmd_choose() {
 }
 
 cmd_test() {
-    local s
-    s=$(resolve_sound) || s="(none found)"
-    echo "Playing: $s"
-    notify "Claude finished · test" "This is how a finished Claude Code turn sounds."
+    local which=${1:-both} s
+    case "$which" in finish|attention|both) ;; *) echo "usage: claude-notify test [finish|attention]" >&2; return 2 ;; esac
+    if [ "$which" != attention ]; then
+        s=$(resolve_sound finish) || s="(none found)"
+        echo "Finished:  $s"
+        notify finish "Claude finished · test" "This is how a finished Claude Code turn sounds."
+    fi
+    [ "$which" = both ] && sleep 2
+    if [ "$which" != finish ]; then
+        s=$(resolve_sound attention) || s="(none found)"
+        echo "Needs you: $s"
+        notify attention "Claude needs your permission · test" "This is how it sounds when Claude is waiting for you."
+    fi
 }
 
 cmd_status() {
-    echo "Config:  $CONFIG $( [ -e "$CONFIG" ] || echo '(not created, defaults in use)')"
-    echo "Sound:   $SOUND $( [ -r "$SOUND" ] || echo '(MISSING, fallback used)')"
-    echo "Volume:  $VOLUME   sound: $SOUND_ENABLED   popup: $POPUP_ENABLED"
-    if command -v jq >/dev/null && [ -r "$SETTINGS" ] &&
-        jq -e 'any(.hooks.Stop[]?.hooks[]?; (.command // "") | test("claude-notify"))' "$SETTINGS" >/dev/null 2>&1; then
-        echo "Hook:    installed in $SETTINGS"
-    else
-        echo "Hook:    NOT installed (run install.sh)"
-    fi
-    echo "Last:    $(cat "$STAMP" 2>/dev/null || echo 'never fired yet')"
+    local ev
+    echo "Config:    $CONFIG $( [ -e "$CONFIG" ] || echo '(not created, defaults in use)')"
+    echo "Finished:  $SOUND $( [ -r "$SOUND" ] || echo '(MISSING, fallback used)')"
+    echo "Needs you: $ATTENTION_SOUND $( [ -r "$ATTENTION_SOUND" ] || echo '(MISSING, fallback used)')"
+    echo "Volume:    $VOLUME   sound: $SOUND_ENABLED   popup: $POPUP_ENABLED   needs-you alerts: $ATTENTION_ENABLED   idle reminder: $IDLE_REMINDER"
+    for ev in Stop Notification PreToolUse; do
+        if command -v jq >/dev/null && [ -r "$SETTINGS" ] &&
+            jq -e --arg ev "$ev" 'any(.hooks[$ev][]?.hooks[]?; (.command // "") | test("claude-notify"))' "$SETTINGS" >/dev/null 2>&1; then
+            printf 'Hook:      %-13s installed\n' "$ev"
+        else
+            printf 'Hook:      %-13s NOT installed (run install.sh)\n' "$ev"
+        fi
+    done
+    echo "Last:      $(cat "$STAMP" 2>/dev/null || echo 'never fired yet')"
 }
 
 load_config
 case "${1:-}" in
     hook)   cmd_hook ;;
-    choose) cmd_choose ;;
+    choose) shift; cmd_choose "$@" ;;
     set)    shift; cmd_set "$@" ;;
-    test)   cmd_test ;;
+    test)   shift; cmd_test "$@" ;;
     status) cmd_status ;;
-    *)      sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; [ -z "${1:-}" ] || exit 2 ;;
+    *)      sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; [ -z "${1:-}" ] || exit 2 ;;
 esac
 exit_code=$?
 # Never fail the Claude Code hook.

@@ -3,11 +3,11 @@
 #
 #   ./install.sh            install, or re-install after changes (idempotent)
 #   ./install.sh update     git pull --ff-only, then install
-#   ./install.sh uninstall  remove the hook, the command and the menu entry (your config stays)
+#   ./install.sh uninstall  remove the hooks, the command and the menu entry (your config stays)
 #
 # The script is copied (not linked) to ~/.local/bin, so the installed tool keeps working
 # even if this directory is moved or deleted. Claude Code updates (dnf / Discover) never
-# touch ~/.claude/settings.json, where the hook lives.
+# touch ~/.claude/settings.json, where the hooks live.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")" && pwd)
 BIN="$HOME/.local/bin/claude-notify"
@@ -49,17 +49,29 @@ edit_settings() {
     mv -f "$tmp" "$SETTINGS"
 }
 
-# Drop every hook entry that runs claude-notify, then empty containers.
+# Drop every hook entry that runs claude-notify (in any event), then empty containers.
 REMOVE_FILTER='
-  if .hooks.Stop then
-    .hooks.Stop |= (map(.hooks |= map(select((.command // "") | test("claude-notify") | not)))
-                    | map(select((.hooks | length) > 0)))
-    | if .hooks.Stop == [] then del(.hooks.Stop) else . end
+  if (.hooks | type) == "object" then
+    .hooks |= with_entries(
+        if (.value | type) == "array" then
+          .value |= (map(if (.hooks | type) == "array"
+                         then .hooks |= map(select((.command // "") | test("claude-notify") | not))
+                         else . end)
+                     | map(select((.hooks | type) != "array" or (.hooks | length) > 0)))
+        else . end)
+    | .hooks |= with_entries(select(.value != []))
     | if .hooks == {} then del(.hooks) else . end
   else . end'
 
+# Stop: Claude finished. Notification: permission prompts, MCP/agent input requests and
+# (optionally) the idle reminder. PreToolUse: a question to you, or a plan to approve.
 ADD_FILTER="$REMOVE_FILTER"'
-  | .hooks.Stop = ((.hooks.Stop // []) + [{"hooks": [{"type": "command", "command": $cmd, "timeout": 10}]}])'
+  | {"type": "command", "command": $cmd, "timeout": 10} as $h
+  | .hooks.Stop = ((.hooks.Stop // []) + [{"hooks": [$h]}])
+  | .hooks.Notification = ((.hooks.Notification // []) + [{
+        "matcher": "permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input|idle_prompt",
+        "hooks": [$h]}])
+  | .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{"matcher": "AskUserQuestion|ExitPlanMode", "hooks": [$h]}])'
 
 do_install() {
     check_deps
@@ -77,7 +89,7 @@ do_install() {
     fi
 
     edit_settings "$ADD_FILTER"
-    echo "Stop hook registered in $SETTINGS (backup: $SETTINGS.bak-claude-notify)"
+    echo "Hooks (Stop, Notification, PreToolUse) registered in $SETTINGS (backup: $SETTINGS.bak-claude-notify)"
     echo
     "$BIN" status
     echo
@@ -87,7 +99,7 @@ do_install() {
 do_uninstall() {
     if [ -e "$SETTINGS" ] && command -v jq >/dev/null; then
         edit_settings "$REMOVE_FILTER"
-        echo "Removed the Stop hook from $SETTINGS"
+        echo "Removed the claude-notify hooks from $SETTINGS"
     fi
     rm -f "$BIN" "$DESKTOP"
     echo "Removed $BIN and the menu entry. Config kept in ${XDG_CONFIG_HOME:-$HOME/.config}/claude-notify/"
