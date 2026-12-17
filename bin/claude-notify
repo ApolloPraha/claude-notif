@@ -51,7 +51,13 @@ load_config() {
     while IFS='=' read -r key value; do
         key=${key//[[:space:]]/}
         case "$key" in ''|\#*) continue ;; esac
-        value=${value%\"}; value=${value#\"}
+        # Allow quotes, surrounding blanks, CRLF and trailing "# comments" (as shown in the README).
+        value=${value#"${value%%[![:space:]]*}"}
+        case "$value" in
+            \"*) value=${value#\"}; value=${value%%\"*} ;;
+            \'*) value=${value#\'}; value=${value%%\'*} ;;
+            *)   value=${value%%[[:space:]]#*}; value=${value%"${value##*[![:space:]]}"} ;;
+        esac
         case "$key" in
             SOUND|ATTENTION_SOUND|VOLUME|SOUND_ENABLED|POPUP_ENABLED|ATTENTION_ENABLED|IDLE_REMINDER|\
             POPUP_TIMEOUT_MS|ICON|ATTENTION_ICON|LOG_EVENTS) printf -v "$key" '%s' "$value" ;;
@@ -91,8 +97,9 @@ set_key() {
     write_default_config
     local tmp
     tmp=$(mktemp "$CONFIG_DIR/.config.XXXXXX") || return 1
-    awk -v k="$1" -v v="$2" '
-        BEGIN { done = 0 }
+    # The value goes through ENVIRON: awk -v would interpret backslashes in it.
+    K="$1" V="$2" awk '
+        BEGIN { done = 0; k = ENVIRON["K"]; v = ENVIRON["V"] }
         $0 ~ "^[[:space:]]*" k "[[:space:]]*=" { if (!done) print k "=" v; done = 1; next }
         { print }
         END { if (!done) print k "=" v }
@@ -165,7 +172,7 @@ oneline() {
 # mtime FILE: modification time in epoch seconds, 0 if missing.
 mtime() { stat -c %Y -- "$1" 2>/dev/null || echo 0; }
 
-# The hook is registered for Stop, Notification and PreToolUse (AskUserQuestion, ExitPlanMode);
+# The hook is registered for Stop, Notification and Pre/PostToolUse (AskUserQuestion, ExitPlanMode);
 # the event name in the JSON decides what to announce. Prints nothing, never blocks.
 cmd_hook() {
     local input="" event="" cwd="" ntype="" tool="" text="" session="" project kind title body
@@ -175,8 +182,10 @@ cmd_hook() {
         IFS=$'\x1f' read -r -d '' event cwd ntype tool session text < <(jq -j '
             [ .hook_event_name // "", .cwd // "", .notification_type // "", .tool_name // "",
               .session_id // "",
-              ( .last_assistant_message // .tool_input.questions[0].question // .message // "" ) ]
+              ( .last_assistant_message // (.tool_input.questions[0].question)? // .message // "" ) ]
             | map(tostring | gsub("\u001f"; " ")) | join("\u001f")' <<<"$input" 2>/dev/null)
+        # Unparseable input: announcing it as "finished" could be wrong, so stay quiet.
+        [ -n "$event" ] || return 0
     fi
     [ -n "$event" ] || event=Stop
     [ -n "$cwd" ] || cwd=$PWD
@@ -189,7 +198,13 @@ cmd_hook() {
     fi
 
     case "$event" in
+        PostToolUse)
+            # The question was answered or the plan approved: the wait is over, so a
+            # permission prompt that follows (e.g. right after plan approval) must be announced.
+            [ -n "$session" ] && rm -f -- "$STATE_DIR/asked-$session" 2>/dev/null
+            return 0 ;;
         Stop)
+            [ -n "$session" ] && rm -f -- "$STATE_DIR/asked-$session" 2>/dev/null
             kind=finish; title="Claude finished"
             [ -n "$body" ] || body="Finished in $cwd" ;;
         PreToolUse)
@@ -326,7 +341,7 @@ cmd_status() {
     echo "Finished:  $SOUND $( [ -r "$SOUND" ] || echo '(MISSING, fallback used)')"
     echo "Needs you: $ATTENTION_SOUND $( [ -r "$ATTENTION_SOUND" ] || echo '(MISSING, fallback used)')"
     echo "Volume:    $VOLUME   sound: $SOUND_ENABLED   popup: $POPUP_ENABLED   needs-you alerts: $ATTENTION_ENABLED   idle reminder: $IDLE_REMINDER"
-    for ev in Stop Notification PreToolUse; do
+    for ev in Stop Notification PreToolUse PostToolUse; do
         if command -v jq >/dev/null && [ -r "$SETTINGS" ] &&
             jq -e --arg ev "$ev" 'any(.hooks[$ev][]?.hooks[]?; (.command // "") | test("claude-notify"))' "$SETTINGS" >/dev/null 2>&1; then
             printf 'Hook:      %-13s installed\n' "$ev"

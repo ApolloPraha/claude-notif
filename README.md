@@ -52,11 +52,12 @@ It takes effect right away, including in Claude Code sessions that are already r
 
 ## How it hooks in
 
-The installer adds one command, `claude-notify hook`, to three [Claude Code hook](https://code.claude.com/docs/en/hooks) events. The event name in the hook's input decides what to announce.
+The installer adds one command, `claude-notify hook`, to four [Claude Code hook](https://code.claude.com/docs/en/hooks) events. The event name in the hook's input decides what to announce.
 
 - **`Stop`:** Claude finished its turn.
 - **`Notification`**, matcher `permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input|idle_prompt`: a permission prompt, or an MCP server or agent asking for input. Claude Code sends `permission_prompt` after about 6 s without you typing, so a prompt you answer right away makes no noise.
 - **`PreToolUse`**, matcher `AskUserQuestion|ExitPlanMode`: Claude is about to ask you a question or show you a plan to approve. The alert comes as soon as the dialog opens. Other tools never reach the script.
+- **`PostToolUse`**, same matcher: you answered the question or approved the plan. This plays nothing. It only ends the "no double alerts" window, so a permission prompt right after you approve a plan still alerts you.
 
 ## Why it needs no maintenance
 

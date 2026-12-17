@@ -38,6 +38,8 @@ check_deps() {
 
 # edit_settings JQ_FILTER: apply a jq filter to settings.json atomically, with a backup.
 edit_settings() {
+    # Edit the real file, so a symlinked settings.json (dotfile managers) stays a symlink.
+    [ -L "$SETTINGS" ] && SETTINGS=$(readlink -f -- "$SETTINGS")
     mkdir -p "$(dirname "$SETTINGS")"
     [ -s "$SETTINGS" ] || echo '{}' > "$SETTINGS"
     jq -e . "$SETTINGS" >/dev/null || { echo "$SETTINGS is not valid JSON, not touching it" >&2; exit 1; }
@@ -65,13 +67,15 @@ REMOVE_FILTER='
 
 # Stop: Claude finished. Notification: permission prompts, MCP/agent input requests and
 # (optionally) the idle reminder. PreToolUse: a question to you, or a plan to approve.
+# PostToolUse: that question/plan was answered, so the next permission prompt is announced.
 ADD_FILTER="$REMOVE_FILTER"'
   | {"type": "command", "command": $cmd, "timeout": 10} as $h
   | .hooks.Stop = ((.hooks.Stop // []) + [{"hooks": [$h]}])
   | .hooks.Notification = ((.hooks.Notification // []) + [{
         "matcher": "permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input|idle_prompt",
         "hooks": [$h]}])
-  | .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{"matcher": "AskUserQuestion|ExitPlanMode", "hooks": [$h]}])'
+  | .hooks.PreToolUse = ((.hooks.PreToolUse // []) + [{"matcher": "AskUserQuestion|ExitPlanMode", "hooks": [$h]}])
+  | .hooks.PostToolUse = ((.hooks.PostToolUse // []) + [{"matcher": "AskUserQuestion|ExitPlanMode", "hooks": [$h]}])'
 
 do_install() {
     check_deps
@@ -89,7 +93,7 @@ do_install() {
     fi
 
     edit_settings "$ADD_FILTER"
-    echo "Hooks (Stop, Notification, PreToolUse) registered in $SETTINGS (backup: $SETTINGS.bak-claude-notify)"
+    echo "Hooks (Stop, Notification, PreToolUse, PostToolUse) registered in $SETTINGS (backup: $SETTINGS.bak-claude-notify)"
     echo
     "$BIN" status
     echo
