@@ -54,6 +54,7 @@ claude-notif set ~/Music/ding.ogg                   # any file works too
   ATTENTION_ENABLED=yes # announce permission prompts, questions, plan approval, MCP input
   IDLE_REMINDER=no      # remind again when Claude is still waiting ~60 s after finishing
   MUTE_WHEN_FOCUSED=yes # no alert while you are looking at Claude's window or tab
+  REPLAY_MUTED=no       # replay a muted "finished" alert ~60 s later if you have looked away
   CLICK_TO_FOCUS=yes    # clicking a popup brings Claude's window and tab to the front
   POPUP_TIMEOUT_MS=6000
   ICON=emblem-success
@@ -72,7 +73,7 @@ claude-notif focus          # toggle it and print the new state
 claude-notif focus on|off   # set it
 ```
 
-**If you walk away** and leave the window focused, KDE can't report idle time, so the "finished" alert is muted at first. Claude Code tells the hook when nobody has replied for about 60 s, and the muted alert plays then. If you are still reading a long reply after 60 s without typing, you get that late alert too. A locked screen never mutes alerts.
+**Replay (off by default):** with `REPLAY_MUTED=yes`, a muted "finished" alert plays when Claude Code sends its idle notice (about 60 s without a reply), but only if you are no longer looking at Claude's window by then: you switched elsewhere or the screen is locked. While you stay on the window reading, it never fires. KDE can't report idle time, so walking away with the window focused and the screen unlocked gets no alert either way.
 
 **Where it works:** KDE Plasma (Wayland or X11), with Claude in a terminal window or an IDE. It asks KWin for the active window through a short-lived KWin script, which takes about 0.3 s. When it can't tell, for example on another desktop or inside tmux or ssh, alerts always play.
 

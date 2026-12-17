@@ -38,6 +38,7 @@ ICON=emblem-success
 ATTENTION_ICON=dialog-question
 LOG_EVENTS=no
 MUTE_WHEN_FOCUSED=yes
+REPLAY_MUTED=no
 CLICK_TO_FOCUS=yes
 # Which waiting popup a new one replaces: one per Claude session (set in cmd_hook / cmd_test).
 POPUP_KEY=default
@@ -57,7 +58,7 @@ load_config() {
         esac
         case "$key" in
             SOUND|ATTENTION_SOUND|VOLUME|SOUND_ENABLED|POPUP_ENABLED|ATTENTION_ENABLED|IDLE_REMINDER|\
-            POPUP_TIMEOUT_MS|ICON|ATTENTION_ICON|LOG_EVENTS|MUTE_WHEN_FOCUSED|CLICK_TO_FOCUS) printf -v "$key" '%s' "$value" ;;
+            POPUP_TIMEOUT_MS|ICON|ATTENTION_ICON|LOG_EVENTS|MUTE_WHEN_FOCUSED|REPLAY_MUTED|CLICK_TO_FOCUS) printf -v "$key" '%s' "$value" ;;
         esac
     done < "$CONFIG"
 }
@@ -82,6 +83,9 @@ ATTENTION_ENABLED=yes
 IDLE_REMINDER=no
 # No alert while you are looking at Claude's window or tab (yes / no). Toggle: claude-notif focus
 MUTE_WHEN_FOCUSED=yes
+# Play a muted "finished" alert later, when ~60 s after it you haven't replied and are no
+# longer looking at Claude's window (switched away, or the screen is locked) (yes / no)
+REPLAY_MUTED=no
 # Clicking the popup brings Claude's window (and Konsole tab) to the front (yes / no)
 CLICK_TO_FOCUS=yes
 POPUP_TIMEOUT_MS=6000
@@ -477,9 +481,9 @@ cmd_hook() {
                     fi ;;
                 elicitation_dialog|elicitation_url_dialog|agent_needs_input) title="Claude needs your input" ;;
                 idle_prompt)
-                    if [ -n "$session" ] && [ -r "$STATE_DIR/muted-$session" ]; then
+                    if [ "$REPLAY_MUTED" = yes ] && [ -n "$session" ] && [ -r "$STATE_DIR/muted-$session" ]; then
                         # The "finished" alert was muted because the window had focus, and ~60 s
-                        # later you still haven't replied: maybe nobody was looking. Play it now.
+                        # later you still haven't replied. Played below unless you are still looking.
                         kind=finish; title="Claude finished"; deferred=1
                         body=$(cat -- "$STATE_DIR/muted-$session" 2>/dev/null)
                         rm -f -- "$STATE_DIR/muted-$session" 2>/dev/null
@@ -493,9 +497,13 @@ cmd_hook() {
     [ "$kind" = attention ] && [ "$ATTENTION_ENABLED" != yes ] && return 0
     [ -n "$body" ] || body="Waiting in $cwd"
 
-    if [ -z "$deferred" ] && [ "$MUTE_WHEN_FOCUSED" = yes ] && window_focused; then
-        # You are looking at it. Keep a muted "finished" alert for the idle_prompt replay above.
-        if [ "$kind" = finish ] && [ -n "$session" ]; then
+    if [ "$MUTE_WHEN_FOCUSED" = yes ] && window_focused; then
+        if [ -n "$deferred" ]; then
+            stamp "$title (replay skipped, window still focused)" "$cwd"
+            return 0
+        fi
+        # You are looking at it. With REPLAY_MUTED, keep a muted "finished" alert for idle_prompt.
+        if [ "$REPLAY_MUTED" = yes ] && [ "$kind" = finish ] && [ -n "$session" ]; then
             { mkdir -p "$STATE_DIR" && printf '%s' "$body" > "$STATE_DIR/muted-$session"; } 2>/dev/null
         fi
         stamp "$title (muted, window focused)" "$cwd"
@@ -614,14 +622,15 @@ Alerts:
   needs you   a permission prompt, a question, plan approval, MCP or agent input
               (announced once each; optional reminder when idle ~60 s after finishing)
   While Claude's window (in Konsole, its tab) is focused, alerts are muted (KDE Plasma).
-  A muted "finished" alert plays ~60 s later if you haven't replied. Locked screen: never muted.
+  Locked screen: never muted. With REPLAY_MUTED=yes a muted "finished" alert plays ~60 s
+  later if you haven't replied and are no longer looking at the window.
   Click a popup (or its entry in the notification history) to bring Claude's window and tab
   to the front.
 
 Config: $CONFIG
   SOUND, ATTENTION_SOUND  sound files            VOLUME             0.0 - 1.0
   SOUND_ENABLED, POPUP_ENABLED, ATTENTION_ENABLED, IDLE_REMINDER, MUTE_WHEN_FOCUSED,
-  CLICK_TO_FOCUS, LOG_EVENTS                                                              yes/no
+  REPLAY_MUTED, CLICK_TO_FOCUS, LOG_EVENTS                                                yes/no
   POPUP_TIMEOUT_MS, ICON, ATTENTION_ICON
 
 Examples:
@@ -658,7 +667,7 @@ cmd_status() {
     echo "Finished:  $SOUND $( [ -r "$SOUND" ] || echo '(MISSING, fallback used)')"
     echo "Needs you: $ATTENTION_SOUND $( [ -r "$ATTENTION_SOUND" ] || echo '(MISSING, fallback used)')"
     echo "Volume:    $VOLUME   sound: $SOUND_ENABLED   popup: $POPUP_ENABLED   needs-you alerts: $ATTENTION_ENABLED   idle reminder: $IDLE_REMINDER"
-    printf 'Focus:     mute while Claude'\''s window is focused: %s' "$(focus_label)"
+    printf 'Focus:     mute while Claude'\''s window is focused: %s, replay muted later: %s' "$(focus_label)" "$REPLAY_MUTED"
     if [ "$MUTE_WHEN_FOCUSED" = yes ]; then
         window_focused
         case $? in
