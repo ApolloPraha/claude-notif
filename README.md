@@ -11,28 +11,38 @@ A desktop notification plus a sound you choose whenever **Claude Code** finishes
 | An MCP server or agent asks for input | **Claude needs your input · ‹project›** | *Ocean · dialog-question* |
 | Still idle ~60 s after finishing (off by default) | **Claude is waiting for you · ‹project›** | *Ocean · dialog-question* |
 
-- **Two sounds:** one for "finished" and one for "needs you", so you can tell them apart without looking. The chooser lists every installed sound theme (Oxygen, Ocean, freedesktop) and also lets you browse for any `.oga/.ogg/.wav/.flac/.mp3/.opus` file.
+- **Two sounds:** one for "finished" and one for "needs you", so you can tell them apart without looking. Pick from every installed sound theme (Oxygen, Ocean, freedesktop) or use any `.oga/.ogg/.wav/.flac/.mp3/.opus` file.
 - **No double alerts:** a question or plan approval that also raises a permission prompt is announced once.
-- **Never blocks Claude:** the hook prints nothing, returns at once and always exits 0.
+- **Quiet while you're watching:** no alert while Claude's window, and in Konsole its tab, is focused. See [Mute while you're watching](#mute-while-youre-watching).
+- **Never blocks Claude:** the hook prints nothing, returns quickly and always exits 0.
 
 ## Install
 
-**Needs:** `jq`, `pipewire-utils` (pw-play), `libnotify` (notify-send) and `kdialog`. A standard Fedora KDE install already has all of them. If one is missing, the installer prints the `dnf install` line for it.
+**Needs:** `jq`, `pipewire-utils` (pw-play), `libnotify` (notify-send) and, for muting while you watch, `python3-gobject`. A standard Fedora KDE install already has all of them. If one is missing, the installer prints the `dnf install` line for it.
 
 ```bash
 git clone <repo-url> claude-notif
 cd claude-notif
-./install.sh            # copies the command, adds the menu entry and the Claude Code hooks
-claude-notify test      # hear and see both alerts
+./install.sh            # copies the command to ~/.local/bin and adds the Claude Code hooks
+claude-notif test       # hear and see both alerts
+claude-notif --help     # all commands
 ```
 
 It takes effect right away, including in Claude Code sessions that are already running. Claude Code reloads hooks from `settings.json` when that file changes.
 
+If `~/.local/bin` is not on your PATH and fish is your login shell, the installer adds it with `fish_add_path`. For other shells it tells you to add it. An installation of the older `claude-notify` is migrated: the config moves to the new folder and the old command is removed.
+
 ## Change the sound
 
-- **From the menu:** open the app launcher and choose **Claude Code notification sound**. Pick which sound to change ("finished" or "needs you"), pick a sound to preview it, then confirm.
-- **From a terminal:** `claude-notify choose [finish|attention]`, or `claude-notify set [--attention] /path/to/sound.oga`.
-- **Other settings:** edit `~/.config/claude-notify/config`. A config created by an older version keeps working; missing keys use the defaults below.
+```bash
+claude-notif sounds                                 # list installed sounds by name; marks the ones in use
+claude-notif play Oxygen-Sys-App-Positive           # preview one
+claude-notif set ocean/completion-success           # sound for "finished" (plays it to confirm)
+claude-notif set --attention ocean/dialog-question  # sound for "needs you"
+claude-notif set ~/Music/ding.ogg                   # any file works too
+```
+
+- **Other settings:** edit `~/.config/claude-notif/config`. A config created by an older version keeps working; missing keys use the defaults below.
 
   ```ini
   SOUND=/usr/share/sounds/ocean/stereo/completion-success.oga        # Claude finished
@@ -42,17 +52,31 @@ It takes effect right away, including in Claude Code sessions that are already r
   POPUP_ENABLED=yes
   ATTENTION_ENABLED=yes # announce permission prompts, questions, plan approval, MCP input
   IDLE_REMINDER=no      # remind again when Claude is still waiting ~60 s after finishing
+  MUTE_WHEN_FOCUSED=yes # no alert while you are looking at Claude's window or tab
   POPUP_TIMEOUT_MS=6000
   ICON=emblem-success
   ATTENTION_ICON=dialog-question
-  LOG_EVENTS=no         # yes: log every hook event to ~/.local/state/claude-notify/events.log
+  LOG_EVENTS=no         # yes: log every hook event to ~/.local/state/claude-notif/events.log
   ```
 
-**Check the setup:** `claude-notify status` shows the config, which hooks are installed and when one last fired.
+**Check the setup:** `claude-notif status` shows the config, which hooks are installed, whether focus detection works and when an alert last fired.
+
+## Mute while you're watching
+
+On by default: if the window running that Claude session is the active one, the alert is skipped, because you're already looking at it. In Konsole the tab has to be the visible one too. Claude running in another tab or window still alerts you.
+
+```bash
+claude-notif focus          # toggle it and print the new state
+claude-notif focus on|off   # set it
+```
+
+**If you walk away** and leave the window focused, KDE can't report idle time, so the "finished" alert is muted at first. Claude Code tells the hook when nobody has replied for about 60 s, and the muted alert plays then. If you are still reading a long reply after 60 s without typing, you get that late alert too. A locked screen never mutes alerts.
+
+**Where it works:** KDE Plasma (Wayland or X11), with Claude in a terminal window or an IDE. It asks KWin for the active window through a short-lived KWin script, which takes about 0.3 s. When it can't tell, for example on another desktop or inside tmux or ssh, alerts always play.
 
 ## How it hooks in
 
-The installer adds one command, `claude-notify hook`, to four [Claude Code hook](https://code.claude.com/docs/en/hooks) events. The event name in the hook's input decides what to announce.
+The installer adds one command, `claude-notif hook`, to four [Claude Code hook](https://code.claude.com/docs/en/hooks) events. The event name in the hook's input decides what to announce.
 
 - **`Stop`:** Claude finished its turn.
 - **`Notification`**, matcher `permission_prompt|elicitation_dialog|elicitation_url_dialog|agent_needs_input|idle_prompt`: a permission prompt, or an MCP server or agent asking for input. Claude Code sends `permission_prompt` after about 6 s without you typing, so a prompt you answer right away makes no noise.
@@ -62,17 +86,17 @@ The installer adds one command, `claude-notify hook`, to four [Claude Code hook]
 ## Why it needs no maintenance
 
 - **The hooks:** they live in `~/.claude/settings.json`. That file is user data, and updates of the `claude-code` package (dnf or Discover) never touch it.
-- **The command:** it is **copied** to `~/.local/bin/claude-notify`, so it doesn't depend on this checkout staying where it is.
+- **The command:** it is **copied** to `~/.local/bin/claude-notif`, so it doesn't depend on this checkout staying where it is.
 - **The sounds:** they come from Fedora's own packages (`ocean-sound-theme`, `oxygen-sounds`, `sound-theme-freedesktop`), which are updated with the system. If the chosen file ever disappears, the tool falls back to Ocean *completion-success*, then to freedesktop *complete*.
 
 ## Update / uninstall
 
 ```bash
 ./install.sh update      # git pull --ff-only, then install again (safe to repeat)
-./install.sh uninstall   # removes the hooks, the command and the menu entry; keeps your config
+./install.sh uninstall   # removes the hooks and the command; keeps your config
 ```
 
-The installer edits `~/.claude/settings.json` with `jq` and leaves your other settings as they are. Before each change it writes a backup to `~/.claude/settings.json.bak-claude-notify`.
+The installer edits `~/.claude/settings.json` with `jq` and leaves your other settings as they are. Before each change it writes a backup to `~/.claude/settings.json.bak-claude-notif`.
 
 ## License
 

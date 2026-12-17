@@ -1,20 +1,13 @@
 #!/bin/bash
-# claude-notify: desktop notification + sound when Claude Code finishes a turn
+# claude-notif: desktop notification + sound when Claude Code finishes a turn
 # or needs you (permission prompt, a question, plan approval, MCP input).
-#
-#   claude-notify hook                      hook entry point (reads the hook JSON on stdin)
-#   claude-notify choose [finish|attention] pick a sound in a dialog (preview before saving)
-#   claude-notify set [--attention] FILE    set a sound from the command line
-#   claude-notify test [finish|attention]   play the sound(s) and show sample notifications
-#   claude-notify status                    show the configuration and which hooks are installed
-#
-# Config: ${XDG_CONFIG_HOME:-~/.config}/claude-notify/config (KEY=value lines).
+# Run "claude-notif --help" for the commands.
 set -u
 
-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-notify"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/claude-notif"
 CONFIG="$CONFIG_DIR/config"
 SETTINGS="$HOME/.claude/settings.json"
-STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/claude-notify"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/claude-notif"
 STAMP="$STATE_DIR/last-fired"
 DEFAULT_SOUND=/usr/share/sounds/ocean/stereo/completion-success.oga
 DEFAULT_ATTENTION_SOUND=/usr/share/sounds/ocean/stereo/dialog-question.oga
@@ -44,6 +37,7 @@ POPUP_TIMEOUT_MS=6000
 ICON=emblem-success
 ATTENTION_ICON=dialog-question
 LOG_EVENTS=no
+MUTE_WHEN_FOCUSED=yes
 
 load_config() {
     [ -r "$CONFIG" ] || return 0
@@ -60,7 +54,7 @@ load_config() {
         esac
         case "$key" in
             SOUND|ATTENTION_SOUND|VOLUME|SOUND_ENABLED|POPUP_ENABLED|ATTENTION_ENABLED|IDLE_REMINDER|\
-            POPUP_TIMEOUT_MS|ICON|ATTENTION_ICON|LOG_EVENTS) printf -v "$key" '%s' "$value" ;;
+            POPUP_TIMEOUT_MS|ICON|ATTENTION_ICON|LOG_EVENTS|MUTE_WHEN_FOCUSED) printf -v "$key" '%s' "$value" ;;
         esac
     done < "$CONFIG"
 }
@@ -69,7 +63,7 @@ write_default_config() {
     [ -e "$CONFIG" ] && return 0
     mkdir -p "$CONFIG_DIR"
     cat > "$CONFIG" <<EOF
-# claude-notify configuration. Change the sounds with: claude-notify choose
+# claude-notif configuration. Change the sounds with: claude-notif sounds / play / set
 # Sound when Claude finishes its turn
 SOUND=$DEFAULT_SOUND
 # Sound when Claude needs you: permission prompt, a question, plan approval, MCP input
@@ -83,11 +77,13 @@ POPUP_ENABLED=yes
 ATTENTION_ENABLED=yes
 # Remind again when Claude has been waiting idle ~60 s after finishing (yes / no)
 IDLE_REMINDER=no
+# No alert while you are looking at Claude's window or tab (yes / no). Toggle: claude-notif focus
+MUTE_WHEN_FOCUSED=yes
 POPUP_TIMEOUT_MS=6000
 # Icon names from the icon theme, or paths to images
 ICON=emblem-success
 ATTENTION_ICON=dialog-question
-# Append every hook event to ~/.local/state/claude-notify/events.log (yes / no)
+# Append every hook event to ~/.local/state/claude-notif/events.log (yes / no)
 LOG_EVENTS=no
 EOF
 }
@@ -172,10 +168,108 @@ oneline() {
 # mtime FILE: modification time in epoch seconds, 0 if missing.
 mtime() { stat -c %Y -- "$1" 2>/dev/null || echo 0; }
 
+# window_focused: exit 0 when the window (and, in Konsole, the tab) running this Claude session
+# is the active one and the screen is not locked; 1 when it is not; 2 when that cannot be told
+# (not KDE Plasma, no python3-gobject, ...), which callers treat as "not focused".
+# KWin has no D-Bus call for the active window, so a throwaway KWin script reports its PID back
+# to us over D-Bus; that PID is then looked up among this process's ancestors.
+window_focused() {
+    command -v python3 >/dev/null || return 2
+    timeout 4 python3 -I - 2>/dev/null <<'PY'
+import os, sys, tempfile
+try:
+    import gi
+    gi.require_version("Gio", "2.0")
+    from gi.repository import Gio, GLib
+except Exception:
+    sys.exit(2)
+
+def ancestors():
+    pids, pid = set(), os.getppid()
+    while pid > 1 and pid not in pids:
+        pids.add(pid)
+        try:
+            with open("/proc/%d/stat" % pid) as f:
+                pid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return pids
+
+def main():
+    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+    def call(dest, path, iface, method, args=None, rtype=None):
+        return bus.call_sync(dest, path, iface, method, args, GLib.VariantType(rtype) if rtype else None,
+                             Gio.DBusCallFlags.NONE, 1000, None)
+    try:
+        if call("org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver",
+                "GetActive", None, "(b)").unpack()[0]:
+            return 1  # screen locked: nobody is looking
+    except GLib.Error:
+        pass
+
+    found, loop = [], GLib.MainLoop()
+    def on_call(conn, sender, path, iface, method, params, invocation):
+        found.append(params.unpack()[0]); invocation.return_value(None); loop.quit()
+    node = Gio.DBusNodeInfo.new_for_xml("<node><interface name='org.claudenotif.Focus'><method name='active'>"
+                                        "<arg type='s' direction='in'/></method></interface></node>")
+    bus.register_object("/", node.interfaces[0], on_call)
+    fd, path = tempfile.mkstemp(prefix="claude-notif-", suffix=".js")
+    name = os.path.basename(path)[:-3]
+    try:
+        os.write(fd, ('var w = workspace.activeWindow; callDBus("%s", "/", "org.claudenotif.Focus", "active", '
+                      'w ? String(w.pid) : "0");' % bus.get_unique_name()).encode())
+        os.close(fd)
+        sid = call("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "loadScript",
+                   GLib.Variant("(ss)", (path, name)), "(i)").unpack()[0]
+        for spath in ("/Scripting/Script%d" % sid, "/%d" % sid):  # KWin 6, KWin 5
+            try:
+                call("org.kde.KWin", spath, "org.kde.kwin.Script", "run"); break
+            except GLib.Error:
+                pass
+        GLib.timeout_add(1500, loop.quit)
+        loop.run()
+    finally:
+        try:
+            call("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript", GLib.Variant("(s)", (name,)))
+        except GLib.Error:
+            pass
+        os.unlink(path)
+    if not found or not found[0].isdigit():
+        return 2
+    active = int(found[0])
+    if active not in ancestors():
+        return 1
+
+    # Konsole: the window is active, but is Claude's tab the visible one?
+    svc, win, sess = (os.environ.get(k, "") for k in ("KONSOLE_DBUS_SERVICE", "KONSOLE_DBUS_WINDOW", "KONSOLE_DBUS_SESSION"))
+    if svc and win and sess.startswith("/Sessions/"):
+        try:
+            owner = call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                         "GetConnectionUnixProcessID", GLib.Variant("(s)", (svc,)), "(u)").unpack()[0]
+            if owner == active:
+                current = call(svc, win, "org.kde.konsole.Window", "currentSession", None, "(i)").unpack()[0]
+                if str(current) != sess[len("/Sessions/"):]:
+                    return 1
+        except GLib.Error:
+            pass
+    return 0
+
+try:
+    sys.exit(main())
+except GLib.Error:
+    sys.exit(2)
+PY
+}
+
+# stamp TEXT CWD: remember the last alert for "claude-notif status".
+stamp() {
+    { mkdir -p "$STATE_DIR" && printf '%s  %s  %s\n' "$(date '+%F %T')" "$1" "$2" > "$STAMP"; } 2>/dev/null
+}
+
 # The hook is registered for Stop, Notification and Pre/PostToolUse (AskUserQuestion, ExitPlanMode);
 # the event name in the JSON decides what to announce. Prints nothing, never blocks.
 cmd_hook() {
-    local input="" event="" cwd="" ntype="" tool="" text="" session="" project kind title body
+    local input="" event="" cwd="" ntype="" tool="" text="" session="" deferred="" project kind title body
     input=$(cat 2>/dev/null || true)
     if command -v jq >/dev/null && [ -n "$input" ]; then
         # One jq call; fields are separated by the unit separator so text may contain tabs.
@@ -204,7 +298,7 @@ cmd_hook() {
             [ -n "$session" ] && rm -f -- "$STATE_DIR/asked-$session" 2>/dev/null
             return 0 ;;
         Stop)
-            [ -n "$session" ] && rm -f -- "$STATE_DIR/asked-$session" 2>/dev/null
+            [ -n "$session" ] && rm -f -- "$STATE_DIR/asked-$session" "$STATE_DIR/muted-$session" 2>/dev/null
             kind=finish; title="Claude finished"
             [ -n "$body" ] || body="Finished in $cwd" ;;
         PreToolUse)
@@ -224,7 +318,16 @@ cmd_hook() {
                         return 0   # the question/plan alert already announced this wait
                     fi ;;
                 elicitation_dialog|elicitation_url_dialog|agent_needs_input) title="Claude needs your input" ;;
-                idle_prompt) [ "$IDLE_REMINDER" = yes ] || return 0; title="Claude is waiting for you" ;;
+                idle_prompt)
+                    if [ -n "$session" ] && [ -r "$STATE_DIR/muted-$session" ]; then
+                        # The "finished" alert was muted because the window had focus, and ~60 s
+                        # later you still haven't replied: maybe nobody was looking. Play it now.
+                        kind=finish; title="Claude finished"; deferred=1
+                        body=$(cat -- "$STATE_DIR/muted-$session" 2>/dev/null)
+                        rm -f -- "$STATE_DIR/muted-$session" 2>/dev/null
+                    else
+                        [ "$IDLE_REMINDER" = yes ] || return 0; title="Claude is waiting for you"
+                    fi ;;
                 *) return 0 ;;
             esac ;;
         *) return 0 ;;
@@ -232,13 +335,21 @@ cmd_hook() {
     [ "$kind" = attention ] && [ "$ATTENTION_ENABLED" != yes ] && return 0
     [ -n "$body" ] || body="Waiting in $cwd"
 
+    if [ -z "$deferred" ] && [ "$MUTE_WHEN_FOCUSED" = yes ] && window_focused; then
+        # You are looking at it. Keep a muted "finished" alert for the idle_prompt replay above.
+        if [ "$kind" = finish ] && [ -n "$session" ]; then
+            { mkdir -p "$STATE_DIR" && printf '%s' "$body" > "$STATE_DIR/muted-$session"; } 2>/dev/null
+        fi
+        stamp "$title (muted, window focused)" "$cwd"
+        return 0
+    fi
+
     notify "$kind" "$title · $project" "$body"
+    stamp "$title" "$cwd"
     {
-        mkdir -p "$STATE_DIR"
-        printf '%s  %s  %s\n' "$(date '+%F %T')" "$title" "$cwd" > "$STAMP"
         local f now
         now=$(date +%s)
-        for f in "$STATE_DIR"/asked-*; do
+        for f in "$STATE_DIR"/asked-* "$STATE_DIR"/muted-*; do
             [ -e "$f" ] && [ $(( now - $(mtime "$f") )) -gt 86400 ] && rm -f -- "$f"
         done
     } 2>/dev/null
@@ -252,76 +363,119 @@ list_sounds() {
     done | sort -u
 }
 
-label_of() {
+# name_of FILE: short name such as ocean/completion-success (the full path outside the sound dirs).
+name_of() {
     local f=$1 d
     for d in "${SOUND_DIRS[@]}"; do
-        case "$f" in "$d"/*) f=${f#"$d"/}; break ;; esac
+        case "$f" in "$d"/*) f=${f#"$d"/}; f=${f%.*}; printf '%s' "${f/\/stereo\//\/}"; return 0 ;; esac
     done
-    f=${f%.*}; f=${f/\/stereo\//\/}
-    printf '%s' "${f//\// · }"
+    printf '%s' "$f"
 }
 
-# save_sound KEY FILE, KEY is SOUND or ATTENTION_SOUND.
-save_sound() {
-    set_key "$1" "$2"
-    printf -v "$1" '%s' "$2"
-    if [ "$1" = ATTENTION_SOUND ]; then echo "Needs-you sound set to: $2"; else echo "Finished sound set to: $2"; fi
+# find_sound NAME|FILE: the file of a sound given by path or by its name from "claude-notif sounds".
+find_sound() {
+    local f
+    if [ -f "$1" ] && [ -r "$1" ]; then readlink -f -- "$1"; return 0; fi
+    while IFS= read -r f; do
+        [ "$(name_of "$f")" = "$1" ] && { printf '%s\n' "$f"; return 0; }
+    done < <(list_sounds)
+    echo "No such sound: $1 (list them with: claude-notif sounds)" >&2
+    return 1
+}
+
+cmd_sounds() {
+    local f n
+    while IFS= read -r f; do
+        n=$(name_of "$f")
+        [ "$f" = "$SOUND" ] && n="$n   <- finished"
+        [ "$f" = "$ATTENTION_SOUND" ] && n="$n   <- needs you"
+        printf '%s\n' "$n"
+    done < <(list_sounds)
+    echo
+    echo "Preview: claude-notif play NAME     Use: claude-notif set [--attention] NAME|FILE"
+}
+
+cmd_play() {
+    local f
+    [ -n "${1:-}" ] || { echo "usage: claude-notif play NAME|FILE" >&2; return 2; }
+    f=$(find_sound "$1") || return 1
+    echo "Playing: $(name_of "$f")"
+    play "$f" wait
 }
 
 cmd_set() {
-    local key=SOUND f
-    [ "${1:-}" = --attention ] && { key=ATTENTION_SOUND; shift; }
-    f=${1:-}
-    [ -n "$f" ] || { echo "usage: claude-notify set [--attention] FILE" >&2; return 2; }
-    f=$(readlink -f -- "$f")
-    [ -r "$f" ] || { echo "Not readable: $1" >&2; return 1; }
-    save_sound "$key" "$f"
+    local key=SOUND what="Finished" f
+    [ "${1:-}" = --attention ] && { key=ATTENTION_SOUND; what="Needs-you"; shift; }
+    [ -n "${1:-}" ] || { echo "usage: claude-notif set [--attention] NAME|FILE" >&2; return 2; }
+    f=$(find_sound "$1") || return 1
+    set_key "$key" "$f" || return 1
+    printf -v "$key" '%s' "$f"
+    echo "$what sound set to: $(name_of "$f")"
+    [ -t 1 ] && play "$f" wait   # let you hear it, when run from a terminal
+    return 0
 }
 
-cmd_choose() {
-    command -v kdialog >/dev/null || { echo "kdialog not found (sudo dnf install kdialog); use: claude-notify set [--attention] FILE" >&2; return 1; }
-    local -a items=()
-    local f choice which=${1:-} key what current
-    if [ -z "$which" ]; then
-        which=$(kdialog --title "Claude Code notification sound" --geometry 420x220 \
-            --menu "Which sound do you want to change?" \
-            finish "Claude finished — $(label_of "$SOUND")" \
-            attention "Claude needs you — $(label_of "$ATTENTION_SOUND")") || return 0
-    fi
-    case "$which" in
-        finish) key=SOUND; what="Claude finished" ;;
-        attention) key=ATTENTION_SOUND; what="Claude needs you" ;;
-        *) echo "usage: claude-notify choose [finish|attention]" >&2; return 2 ;;
+focus_label() { if [ "$MUTE_WHEN_FOCUSED" = yes ]; then echo on; else echo off; fi; }
+
+# cmd_focus [on|off|toggle]: switch "mute while Claude's window is focused".
+cmd_focus() {
+    local v
+    case "${1:-toggle}" in
+        on|yes) v=yes ;;
+        off|no) v=no ;;
+        toggle) if [ "$MUTE_WHEN_FOCUSED" = yes ]; then v=no; else v=yes; fi ;;
+        *) echo "usage: claude-notif focus [on|off|toggle]" >&2; return 2 ;;
     esac
-    current=${!key}
-    while IFS= read -r f; do
-        items+=("$f" "$(label_of "$f")")
-    done < <(list_sounds)
-    while :; do
-        choice=$(kdialog --title "Sound for: $what" --geometry 520x640 \
-            --default "$current" \
-            --menu "Current: $(label_of "$current")\n\nPick a sound to preview it:" \
-            "__browse__" "Browse for any file…" "${items[@]}") || return 0
-        if [ "$choice" = "__browse__" ]; then
-            choice=$(kdialog --title "Choose a sound file" --getopenfilename "${current%/*}" \
-                "Audio files (*.oga *.ogg *.wav *.flac *.mp3 *.opus)") || continue
-        fi
-        [ -r "$choice" ] || continue
-        play "$choice"
-        kdialog --title "Sound for: $what" \
-            --yesnocancel "Use this sound for: $what?\n\n$(label_of "$choice")\n\n(No = back to the list)" \
-            --yes-label "Use it" --no-label "Back" --cancel-label "Quit"
-        case $? in
-            0) save_sound "$key" "$choice"; kdialog --title "Claude Code notification sound" --passivepopup "$what: $(label_of "$choice")" 3 ; return 0 ;;
-            1) continue ;;
-            *) return 0 ;;
-        esac
-    done
+    set_key MUTE_WHEN_FOCUSED "$v" || return 1
+    MUTE_WHEN_FOCUSED=$v
+    if [ "$v" = yes ]; then
+        echo "Mute when focused: on (no alert while you are looking at Claude's window or tab)"
+    else
+        echo "Mute when focused: off (alerts even when Claude's window is focused)"
+    fi
+}
+
+cmd_help() {
+    cat <<EOF
+claude-notif - sound and desktop notification when Claude Code finishes or needs you
+
+Usage: claude-notif COMMAND [ARGS]
+
+Commands:
+  sounds                       list installed sounds by name, marking the ones in use
+  play NAME|FILE               preview a sound
+  set [--attention] NAME|FILE  sound for "finished", or with --attention for "needs you"
+  focus [on|off]               mute alerts while you look at Claude's window (no argument: toggle)
+  test [finish|attention]      show and play the alerts as they will appear
+  status                       settings, installed hooks, focus detection, last alert
+  hook                         entry point for the Claude Code hooks (reads JSON on stdin)
+  -h, --help                   show this help
+
+Alerts:
+  finished    Claude ended its turn
+  needs you   a permission prompt, a question, plan approval, MCP or agent input
+              (announced once each; optional reminder when idle ~60 s after finishing)
+  While Claude's window (in Konsole, its tab) is focused, alerts are muted (KDE Plasma).
+  A muted "finished" alert plays ~60 s later if you haven't replied. Locked screen: never muted.
+
+Config: $CONFIG
+  SOUND, ATTENTION_SOUND  sound files            VOLUME             0.0 - 1.0
+  SOUND_ENABLED, POPUP_ENABLED, ATTENTION_ENABLED, IDLE_REMINDER, MUTE_WHEN_FOCUSED, LOG_EVENTS  yes/no
+  POPUP_TIMEOUT_MS, ICON, ATTENTION_ICON
+
+Examples:
+  claude-notif sounds
+  claude-notif play ocean/bell
+  claude-notif set --attention ocean/bell
+  claude-notif focus off
+
+Install, update, remove: ./install.sh [update|uninstall] in the claude-notif repository.
+EOF
 }
 
 cmd_test() {
     local which=${1:-both} s
-    case "$which" in finish|attention|both) ;; *) echo "usage: claude-notify test [finish|attention]" >&2; return 2 ;; esac
+    case "$which" in finish|attention|both) ;; *) echo "usage: claude-notif test [finish|attention]" >&2; return 2 ;; esac
     if [ "$which" != attention ]; then
         s=$(resolve_sound finish) || s="(none found)"
         echo "Finished:  $s"
@@ -341,9 +495,20 @@ cmd_status() {
     echo "Finished:  $SOUND $( [ -r "$SOUND" ] || echo '(MISSING, fallback used)')"
     echo "Needs you: $ATTENTION_SOUND $( [ -r "$ATTENTION_SOUND" ] || echo '(MISSING, fallback used)')"
     echo "Volume:    $VOLUME   sound: $SOUND_ENABLED   popup: $POPUP_ENABLED   needs-you alerts: $ATTENTION_ENABLED   idle reminder: $IDLE_REMINDER"
+    printf 'Focus:     mute while Claude'\''s window is focused: %s' "$(focus_label)"
+    if [ "$MUTE_WHEN_FOCUSED" = yes ]; then
+        window_focused
+        case $? in
+            0) echo "  (works: this terminal is focused right now)" ;;
+            1) echo "  (works: this terminal is not focused right now)" ;;
+            *) echo "  (UNAVAILABLE here, so alerts always play; needs KDE Plasma and python3-gobject)" ;;
+        esac
+    else
+        echo "  (toggle: claude-notif focus)"
+    fi
     for ev in Stop Notification PreToolUse PostToolUse; do
         if command -v jq >/dev/null && [ -r "$SETTINGS" ] &&
-            jq -e --arg ev "$ev" 'any(.hooks[$ev][]?.hooks[]?; (.command // "") | test("claude-notify"))' "$SETTINGS" >/dev/null 2>&1; then
+            jq -e --arg ev "$ev" 'any(.hooks[$ev][]?.hooks[]?; (.command // "") | test("claude-notif"))' "$SETTINGS" >/dev/null 2>&1; then
             printf 'Hook:      %-13s installed\n' "$ev"
         else
             printf 'Hook:      %-13s NOT installed (run install.sh)\n' "$ev"
@@ -355,11 +520,14 @@ cmd_status() {
 load_config
 case "${1:-}" in
     hook)   cmd_hook ;;
-    choose) shift; cmd_choose "$@" ;;
+    sounds) cmd_sounds ;;
+    play)   shift; cmd_play "$@" ;;
     set)    shift; cmd_set "$@" ;;
     test)   shift; cmd_test "$@" ;;
+    focus)  shift; cmd_focus "$@" ;;
     status) cmd_status ;;
-    *)      sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; [ -z "${1:-}" ] || exit 2 ;;
+    ''|-h|--help|help) cmd_help ;;
+    *)      echo "claude-notif: unknown command '$1'. See: claude-notif --help" >&2; exit 2 ;;
 esac
 exit_code=$?
 # Never fail the Claude Code hook.
