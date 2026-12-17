@@ -14,6 +14,7 @@ A desktop notification plus a sound you choose whenever **Claude Code** finishes
 - **Two sounds:** one for "finished" and one for "needs you", so you can tell them apart without looking. Pick from every installed sound theme (Oxygen, Ocean, freedesktop) or use any `.oga/.ogg/.wav/.flac/.mp3/.opus` file.
 - **No double alerts:** a question or plan approval that also raises a permission prompt is announced once.
 - **Quiet while you're watching:** no alert while Claude's window, and in Konsole its tab, is focused. See [Mute while you're watching](#mute-while-youre-watching).
+- **Click to jump there:** clicking a popup brings Claude's window, and in Konsole its tab, to the front. See [Click a popup to jump to Claude](#click-a-popup-to-jump-to-claude).
 - **Never blocks Claude:** the hook prints nothing, returns quickly and always exits 0.
 
 ## Install
@@ -53,6 +54,7 @@ claude-notif set ~/Music/ding.ogg                   # any file works too
   ATTENTION_ENABLED=yes # announce permission prompts, questions, plan approval, MCP input
   IDLE_REMINDER=no      # remind again when Claude is still waiting ~60 s after finishing
   MUTE_WHEN_FOCUSED=yes # no alert while you are looking at Claude's window or tab
+  CLICK_TO_FOCUS=yes    # clicking a popup brings Claude's window and tab to the front
   POPUP_TIMEOUT_MS=6000
   ICON=emblem-success
   ATTENTION_ICON=dialog-question
@@ -73,6 +75,14 @@ claude-notif focus on|off   # set it
 **If you walk away** and leave the window focused, KDE can't report idle time, so the "finished" alert is muted at first. Claude Code tells the hook when nobody has replied for about 60 s, and the muted alert plays then. If you are still reading a long reply after 60 s without typing, you get that late alert too. A locked screen never mutes alerts.
 
 **Where it works:** KDE Plasma (Wayland or X11), with Claude in a terminal window or an IDE. It asks KWin for the active window through a short-lived KWin script, which takes about 0.3 s. When it can't tell, for example on another desktop or inside tmux or ssh, alerts always play.
+
+## Click a popup to jump to Claude
+
+Click the popup, or its entry in Plasma's notification history, and the window running that Claude session comes to the front. If it is minimized it is restored. In Konsole, Claude's tab becomes the visible one.
+
+- **One live popup per session:** when the same Claude session alerts again, the older popup is closed, since it is out of date. Popups from other sessions stay.
+- **How long it works:** a small helper waits in the background for the click. It stops when you click or dismiss the popup, or after 4 hours; the popup is then closed too. The hook itself still returns at once.
+- **Turn it off:** set `CLICK_TO_FOCUS=no` for a plain popup. Without `python3-gobject` you also get a plain popup, just not clickable.
 
 ## How it hooks in
 

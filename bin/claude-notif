@@ -38,6 +38,9 @@ ICON=emblem-success
 ATTENTION_ICON=dialog-question
 LOG_EVENTS=no
 MUTE_WHEN_FOCUSED=yes
+CLICK_TO_FOCUS=yes
+# Which waiting popup a new one replaces: one per Claude session (set in cmd_hook / cmd_test).
+POPUP_KEY=default
 
 load_config() {
     [ -r "$CONFIG" ] || return 0
@@ -54,7 +57,7 @@ load_config() {
         esac
         case "$key" in
             SOUND|ATTENTION_SOUND|VOLUME|SOUND_ENABLED|POPUP_ENABLED|ATTENTION_ENABLED|IDLE_REMINDER|\
-            POPUP_TIMEOUT_MS|ICON|ATTENTION_ICON|LOG_EVENTS|MUTE_WHEN_FOCUSED) printf -v "$key" '%s' "$value" ;;
+            POPUP_TIMEOUT_MS|ICON|ATTENTION_ICON|LOG_EVENTS|MUTE_WHEN_FOCUSED|CLICK_TO_FOCUS) printf -v "$key" '%s' "$value" ;;
         esac
     done < "$CONFIG"
 }
@@ -79,6 +82,8 @@ ATTENTION_ENABLED=yes
 IDLE_REMINDER=no
 # No alert while you are looking at Claude's window or tab (yes / no). Toggle: claude-notif focus
 MUTE_WHEN_FOCUSED=yes
+# Clicking the popup brings Claude's window (and Konsole tab) to the front (yes / no)
+CLICK_TO_FOCUS=yes
 POPUP_TIMEOUT_MS=6000
 # Icon names from the icon theme, or paths to images
 ICON=emblem-success
@@ -139,11 +144,20 @@ escape_markup() {
     printf '%s' "$s"
 }
 
-# popup TITLE BODY [ICON]
+# popup TITLE BODY [ICON]: with CLICK_TO_FOCUS, a detached helper shows the popup and waits
+# for a click on it (also from the notification history); the hook itself returns at once.
 popup() {
+    local title body icon=${3:-$ICON}
+    title=$(escape_markup "$1"); body=$(escape_markup "$2")
+    if [ "$CLICK_TO_FOCUS" = yes ] && command -v python3 >/dev/null; then
+        mkdir -p "$STATE_DIR" 2>/dev/null
+        setsid -f python3 -I -c "$KDE_HELPER" claude-notif-popup "$POPUP_KEY" "$(ancestor_pids)" \
+            "$title" "$body" "$icon" "$POPUP_TIMEOUT_MS" "$STATE_DIR" >/dev/null 2>&1 </dev/null
+        return 0
+    fi
     command -v notify-send >/dev/null || return 0
-    setsid -f notify-send -a "Claude Code" -i "${3:-$ICON}" -u normal -t "$POPUP_TIMEOUT_MS" \
-        "$(escape_markup "$1")" "$(escape_markup "$2")" >/dev/null 2>&1 </dev/null
+    setsid -f notify-send -a "Claude Code" -i "$icon" -u normal -t "$POPUP_TIMEOUT_MS" \
+        "$title" "$body" >/dev/null 2>&1 </dev/null
 }
 
 # notify KIND TITLE BODY, KIND is finish or attention.
@@ -168,97 +182,240 @@ oneline() {
 # mtime FILE: modification time in epoch seconds, 0 if missing.
 mtime() { stat -c %Y -- "$1" 2>/dev/null || echo 0; }
 
-# window_focused: exit 0 when the window (and, in Konsole, the tab) running this Claude session
-# is the active one and the screen is not locked; 1 when it is not; 2 when that cannot be told
-# (not KDE Plasma, no python3-gobject, ...), which callers treat as "not focused".
-# KWin has no D-Bus call for the active window, so a throwaway KWin script reports its PID back
-# to us over D-Bus; that PID is then looked up among this process's ancestors.
-window_focused() {
-    command -v python3 >/dev/null || return 2
-    timeout 4 python3 -I - 2>/dev/null <<'PY'
-import os, sys, tempfile
+# ancestor_pids: this process and its ancestors, closest first (the terminal or IDE window
+# running Claude is one of them). Detached helpers get the list, as they lose the ancestry.
+ancestor_pids() {
+    local pid=$$ stat out=""
+    while [ "$pid" -gt 1 ] 2>/dev/null; do
+        out+="$pid "
+        read -r stat < "/proc/$pid/stat" 2>/dev/null || break
+        stat=${stat##*) }
+        set -- $stat
+        pid=${2:-0}
+    done
+    printf '%s' "${out% }"
+}
+
+# KDE Plasma helper, run with: python3 -I -c "$KDE_HELPER" MODE ARGS
+#   focused PIDS          exit 0 if the active window (and Konsole tab) belongs to PIDS and the
+#                         screen is unlocked, 1 if not, 2 if that cannot be told
+#   raise PIDS            switch to Claude's Konsole tab and activate its window
+#   claude-notif-popup KEY PIDS TITLE BODY ICON TIMEOUT_MS STATE_DIR
+#                         show the popup; a click on it runs "raise". Waits up to 4 h, and a newer
+#                         popup with the same KEY (Claude session) closes this one.
+# KWin has no D-Bus call for the active window or for activating one, so a throwaway KWin
+# script does that and reports back to this process over D-Bus.
+read -r -d '' KDE_HELPER <<'PY'
+import os, signal, sys, tempfile
 try:
     import gi
     gi.require_version("Gio", "2.0")
     from gi.repository import Gio, GLib
 except Exception:
-    sys.exit(2)
+    Gio = None
 
-def ancestors():
-    pids, pid = set(), os.getppid()
-    while pid > 1 and pid not in pids:
-        pids.add(pid)
+CALLBACK = "org.claudenotif.Callback"
+NOTIFICATIONS = ("org.freedesktop.Notifications", "/org/freedesktop/Notifications", "org.freedesktop.Notifications")
+POPUP_MAX_SECONDS = 4 * 3600
+POPUP_MARKER = "claude-notif-popup"
+
+RAISE_JS = """
+var list = workspace.windowList ? workspace.windowList() : workspace.clientList();
+var best = null, rank = pids.length;
+for (var i = 0; i < list.length; i++) {
+    var w = list[i], r = pids.indexOf(w.pid);
+    if (r >= 0 && r <= rank && w.normalWindow && !w.skipTaskbar) { best = w; rank = r; }
+}
+if (best) {
+    best.minimized = false;
+    if ("activeWindow" in workspace) workspace.activeWindow = best; else workspace.activeClient = best;
+}
+reply(best ? best.pid : 0);
+"""
+
+class Desktop:
+    def __init__(self):
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+        self.loop, self.reply = None, None
+        node = Gio.DBusNodeInfo.new_for_xml("<node><interface name='%s'><method name='reply'>"
+                                            "<arg type='s' direction='in'/></method></interface></node>" % CALLBACK)
+        self.bus.register_object("/", node.interfaces[0], self._on_reply)
+
+    def _on_reply(self, conn, sender, path, iface, method, params, invocation):
+        self.reply = params.unpack()[0]
+        invocation.return_value(None)
+        if self.loop:
+            self.loop.quit()
+
+    def call(self, dest, path, iface, method, args=None, rtype=None):
+        return self.bus.call_sync(dest, path, iface, method, args, GLib.VariantType(rtype) if rtype else None,
+                                  Gio.DBusCallFlags.NONE, 1000, None)
+
+    def kwin(self, body):
+        """Run JavaScript in KWin; it answers with reply(value). Returns that string, or None."""
+        js = 'function reply(v) { callDBus("%s", "/", "%s", "reply", String(v)); }\n%s' % (
+            self.bus.get_unique_name(), CALLBACK, body)
+        fd, path = tempfile.mkstemp(prefix="claude-notif-", suffix=".js")
+        name = os.path.basename(path)[:-3]
+        self.loop, self.reply = GLib.MainLoop(), None
+        timer = None
         try:
-            with open("/proc/%d/stat" % pid) as f:
-                pid = int(f.read().rsplit(")", 1)[1].split()[1])
-        except (OSError, ValueError, IndexError):
-            break
-    return pids
-
-def main():
-    bus = Gio.bus_get_sync(Gio.BusType.SESSION)
-    def call(dest, path, iface, method, args=None, rtype=None):
-        return bus.call_sync(dest, path, iface, method, args, GLib.VariantType(rtype) if rtype else None,
-                             Gio.DBusCallFlags.NONE, 1000, None)
-    try:
-        if call("org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver",
-                "GetActive", None, "(b)").unpack()[0]:
-            return 1  # screen locked: nobody is looking
-    except GLib.Error:
-        pass
-
-    found, loop = [], GLib.MainLoop()
-    def on_call(conn, sender, path, iface, method, params, invocation):
-        found.append(params.unpack()[0]); invocation.return_value(None); loop.quit()
-    node = Gio.DBusNodeInfo.new_for_xml("<node><interface name='org.claudenotif.Focus'><method name='active'>"
-                                        "<arg type='s' direction='in'/></method></interface></node>")
-    bus.register_object("/", node.interfaces[0], on_call)
-    fd, path = tempfile.mkstemp(prefix="claude-notif-", suffix=".js")
-    name = os.path.basename(path)[:-3]
-    try:
-        os.write(fd, ('var w = workspace.activeWindow; callDBus("%s", "/", "org.claudenotif.Focus", "active", '
-                      'w ? String(w.pid) : "0");' % bus.get_unique_name()).encode())
-        os.close(fd)
-        sid = call("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "loadScript",
-                   GLib.Variant("(ss)", (path, name)), "(i)").unpack()[0]
-        for spath in ("/Scripting/Script%d" % sid, "/%d" % sid):  # KWin 6, KWin 5
+            os.write(fd, js.encode())
+            os.close(fd)
+            sid = self.call("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "loadScript",
+                            GLib.Variant("(ss)", (path, name)), "(i)").unpack()[0]
+            for spath in ("/Scripting/Script%d" % sid, "/%d" % sid):  # KWin 6, KWin 5
+                try:
+                    self.call("org.kde.KWin", spath, "org.kde.kwin.Script", "run")
+                    break
+                except GLib.Error:
+                    pass
+            timer = GLib.timeout_add(1500, self.loop.quit)
+            self.loop.run()
+        finally:
+            if timer and self.reply is not None:
+                GLib.source_remove(timer)
             try:
-                call("org.kde.KWin", spath, "org.kde.kwin.Script", "run"); break
+                self.call("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript",
+                          GLib.Variant("(s)", (name,)))
             except GLib.Error:
                 pass
-        GLib.timeout_add(1500, loop.quit)
-        loop.run()
-    finally:
+            os.unlink(path)
+        return self.reply
+
+    def konsole_tab(self, pids, switch):
+        """True/False: is Claude's Konsole tab the current one (after switching to it if asked)?
+        None when Claude does not run in a Konsole window of these PIDS."""
+        svc, win, sess = (os.environ.get(k, "") for k in ("KONSOLE_DBUS_SERVICE", "KONSOLE_DBUS_WINDOW", "KONSOLE_DBUS_SESSION"))
+        if not (svc and win and sess.startswith("/Sessions/")):
+            return None
         try:
-            call("org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting", "unloadScript", GLib.Variant("(s)", (name,)))
+            owner = self.call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                              "GetConnectionUnixProcessID", GLib.Variant("(s)", (svc,)), "(u)").unpack()[0]
+            if owner not in pids:
+                return None
+            n = int(sess[len("/Sessions/"):])
+            if switch:
+                self.call(svc, win, "org.kde.konsole.Window", "setCurrentSession", GLib.Variant("(i)", (n,)))
+            return self.call(svc, win, "org.kde.konsole.Window", "currentSession", None, "(i)").unpack()[0] == n
+        except (GLib.Error, ValueError):
+            return None
+
+    def focused(self, pids):
+        try:
+            if self.call("org.freedesktop.ScreenSaver", "/ScreenSaver", "org.freedesktop.ScreenSaver",
+                         "GetActive", None, "(b)").unpack()[0]:
+                return 1  # screen locked: nobody is looking
         except GLib.Error:
             pass
-        os.unlink(path)
-    if not found or not found[0].isdigit():
+        active = self.kwin("var w = workspace.activeWindow; reply(w ? w.pid : 0);")
+        if not active or not active.isdigit():
+            return 2
+        if int(active) not in pids:
+            return 1
+        return 1 if self.konsole_tab(pids, False) is False else 0
+
+    def raise_window(self, pids):
+        self.konsole_tab(pids, True)
+        got = self.kwin("var pids = [%s];\n%s" % (",".join(map(str, pids)), RAISE_JS))
+        return bool(got) and got != "0"
+
+def popup(key, pids, title, body, icon, timeout, state_dir):
+    try:
+        timeout = int(timeout)
+    except ValueError:
+        timeout = -1
+    d = Desktop()
+    # One waiting popup per Claude session: close the previous one, its alert is out of date.
+    pidfile = os.path.join(state_dir, "popup-" + key)
+    try:
+        with open(pidfile) as f:
+            old = int(f.read().split()[0])
+        with open("/proc/%d/cmdline" % old, "rb") as f:
+            if POPUP_MARKER.encode() in f.read().split(b"\0"):
+                os.kill(old, signal.SIGTERM)
+    except (OSError, ValueError):
+        pass
+    with open(pidfile, "w") as f:
+        f.write(str(os.getpid()))
+
+    loop, nid, clicked, give_up = GLib.MainLoop(), [0], [], []
+    def on_signal(conn, sender, path, iface, name, params, *data):
+        args = params.unpack()
+        if args[0] != nid[0]:
+            return
+        if name == "ActionInvoked" and args[1] == "default":
+            clicked.append(True)
+            loop.quit()
+        elif name == "NotificationClosed":
+            loop.quit()
+    def stop():
+        give_up.append(True)
+        loop.quit()
+        return False
+    d.bus.signal_subscribe(None, NOTIFICATIONS[2], None, NOTIFICATIONS[1], None, Gio.DBusSignalFlags.NONE, on_signal)
+    nid[0] = d.call(*NOTIFICATIONS, "Notify", GLib.Variant("(susssasa{sv}i)", (
+        "Claude Code", 0, icon, title, body, ["default", "Show Claude"],
+        {"urgency": GLib.Variant("y", 1)}, timeout)), "(u)").unpack()[0]
+    with open(pidfile, "w") as f:
+        f.write("%d %d\n" % (os.getpid(), nid[0]))  # PID and notification ID, handy for debugging
+    try:  # PyGObject >= 3.52 moved it to GLibUnix
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+        GLibUnix.signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, stop)
+    except (ImportError, ValueError, AttributeError):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, stop)
+    GLib.timeout_add_seconds(POPUP_MAX_SECONDS, stop)
+    loop.run()
+    try:
+        with open(pidfile) as f:
+            if f.read().split()[:1] == [str(os.getpid())]:
+                os.unlink(pidfile)
+    except OSError:
+        pass
+    if give_up:
+        try:
+            d.call(*NOTIFICATIONS, "CloseNotification", GLib.Variant("(u)", (nid[0],)))
+        except GLib.Error:
+            pass
+    elif clicked:
+        d.raise_window(pids)
+
+def main():
+    mode, args = sys.argv[1], sys.argv[2:]
+    if mode == POPUP_MARKER:
+        key, pids, title, body, icon, timeout, state_dir = args
+        try:
+            if Gio is None:
+                raise RuntimeError("no python3-gobject")
+            popup(key, [int(p) for p in pids.split()], title, body, icon, timeout, state_dir)
+        except Exception:
+            # Still show the alert, just without click-to-focus.
+            os.execvp("notify-send", ["notify-send", "-a", "Claude Code", "-i", icon, "-u", "normal",
+                                      "-t", timeout, title, body])
+        return 0
+    if Gio is None:
         return 2
-    active = int(found[0])
-    if active not in ancestors():
-        return 1
+    pids = [int(p) for p in args[0].split()]
+    try:
+        d = Desktop()
+        if mode == "focused":
+            return d.focused(pids)
+        if mode == "raise":
+            return 0 if d.raise_window(pids) else 1
+    except GLib.Error:
+        return 2
+    return 2
 
-    # Konsole: the window is active, but is Claude's tab the visible one?
-    svc, win, sess = (os.environ.get(k, "") for k in ("KONSOLE_DBUS_SERVICE", "KONSOLE_DBUS_WINDOW", "KONSOLE_DBUS_SESSION"))
-    if svc and win and sess.startswith("/Sessions/"):
-        try:
-            owner = call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
-                         "GetConnectionUnixProcessID", GLib.Variant("(s)", (svc,)), "(u)").unpack()[0]
-            if owner == active:
-                current = call(svc, win, "org.kde.konsole.Window", "currentSession", None, "(i)").unpack()[0]
-                if str(current) != sess[len("/Sessions/"):]:
-                    return 1
-        except GLib.Error:
-            pass
-    return 0
-
-try:
-    sys.exit(main())
-except GLib.Error:
-    sys.exit(2)
+sys.exit(main())
 PY
+
+# window_focused: exit 0 when the window (and, in Konsole, the tab) running this Claude session
+# is the active one and the screen is not locked; 1 when it is not; 2 when that cannot be told
+# (not KDE Plasma, no python3-gobject, ...), which callers treat as "not focused".
+window_focused() {
+    command -v python3 >/dev/null || return 2
+    timeout 4 python3 -I -c "$KDE_HELPER" focused "$(ancestor_pids)" 2>/dev/null
 }
 
 # stamp TEXT CWD: remember the last alert for "claude-notif status".
@@ -286,6 +443,7 @@ cmd_hook() {
     project=${cwd%/}; project=${project##*/}; [ -n "$project" ] || project=$cwd
     body=$(oneline "$text")
     session=${session//[^A-Za-z0-9_-]/}
+    POPUP_KEY=${session:-default}
 
     if [ "$LOG_EVENTS" = yes ]; then
         { mkdir -p "$STATE_DIR" && printf '%s %s\n' "$(date '+%F %T')" "$(jq -c . <<<"$input" 2>/dev/null || printf '%s' "$input")" >> "$STATE_DIR/events.log"; } 2>/dev/null
@@ -349,7 +507,7 @@ cmd_hook() {
     {
         local f now
         now=$(date +%s)
-        for f in "$STATE_DIR"/asked-* "$STATE_DIR"/muted-*; do
+        for f in "$STATE_DIR"/asked-* "$STATE_DIR"/muted-* "$STATE_DIR"/popup-*; do
             [ -e "$f" ] && [ $(( now - $(mtime "$f") )) -gt 86400 ] && rm -f -- "$f"
         done
     } 2>/dev/null
@@ -457,10 +615,13 @@ Alerts:
               (announced once each; optional reminder when idle ~60 s after finishing)
   While Claude's window (in Konsole, its tab) is focused, alerts are muted (KDE Plasma).
   A muted "finished" alert plays ~60 s later if you haven't replied. Locked screen: never muted.
+  Click a popup (or its entry in the notification history) to bring Claude's window and tab
+  to the front.
 
 Config: $CONFIG
   SOUND, ATTENTION_SOUND  sound files            VOLUME             0.0 - 1.0
-  SOUND_ENABLED, POPUP_ENABLED, ATTENTION_ENABLED, IDLE_REMINDER, MUTE_WHEN_FOCUSED, LOG_EVENTS  yes/no
+  SOUND_ENABLED, POPUP_ENABLED, ATTENTION_ENABLED, IDLE_REMINDER, MUTE_WHEN_FOCUSED,
+  CLICK_TO_FOCUS, LOG_EVENTS                                                              yes/no
   POPUP_TIMEOUT_MS, ICON, ATTENTION_ICON
 
 Examples:
@@ -479,12 +640,14 @@ cmd_test() {
     if [ "$which" != attention ]; then
         s=$(resolve_sound finish) || s="(none found)"
         echo "Finished:  $s"
+        POPUP_KEY=test-finish
         notify finish "Claude finished · test" "This is how a finished Claude Code turn sounds."
     fi
     [ "$which" = both ] && sleep 2
     if [ "$which" != finish ]; then
         s=$(resolve_sound attention) || s="(none found)"
         echo "Needs you: $s"
+        POPUP_KEY=test-attention
         notify attention "Claude needs your permission · test" "This is how it sounds when Claude is waiting for you."
     fi
 }
@@ -506,6 +669,7 @@ cmd_status() {
     else
         echo "  (toggle: claude-notif focus)"
     fi
+    echo "Click:     clicking a popup brings Claude's window to the front: $CLICK_TO_FOCUS"
     for ev in Stop Notification PreToolUse PostToolUse; do
         if command -v jq >/dev/null && [ -r "$SETTINGS" ] &&
             jq -e --arg ev "$ev" 'any(.hooks[$ev][]?.hooks[]?; (.command // "") | test("claude-notif"))' "$SETTINGS" >/dev/null 2>&1; then

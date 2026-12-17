@@ -101,8 +101,15 @@ ensure_on_path() {
     local dir=${BIN%/*}
     case ":$PATH:" in *":$dir:"*) return 0 ;; esac
     if command -v fish >/dev/null && [ "$(basename "$(getent passwd "$USER" | cut -d: -f7)")" = fish ]; then
-        fish -c "fish_add_path --universal $(printf '%q' "$dir")" &&
+        # Run from another shell, PATH above is not fish's: ask fish itself. (fish_add_path
+        # returns 1 when there is nothing to add, which must not abort the install.)
+        if fish -c "contains -- $(printf '%q' "$dir") \$PATH" 2>/dev/null; then
+            return 0
+        elif fish -c "fish_add_path --universal $(printf '%q' "$dir")" 2>/dev/null; then
             echo "Added $dir to your fish PATH (fish_add_path)"
+        else
+            echo "Note: could not add $dir to your fish PATH; run: fish_add_path $dir"
+        fi
     else
         echo "Note: $dir is not on your PATH. Add it to run claude-notif by name."
     fi
